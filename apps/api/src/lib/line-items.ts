@@ -1728,6 +1728,19 @@ type EvidencePage = { type: string; fields: Record<string, unknown>; markdown?: 
 export function invoiceIdentityEvidence(invoice: EvidencePage, packet: EvidencePage[]) {
   const f = invoice.fields;
   const changes: Record<string, string> = {};
+  if (invoice.type === "E-Way Bill") {
+    const linked = packet.filter(page => page.type === "Tax Invoice" && page.fields.eWayBillNumber === f.eWayBillNumber);
+    if (linked.length !== 1) return changes;
+    const party = invoiceIdentityEvidence(linked[0],packet).supplierGstin;
+    const manuallySet = f.__manualCorrections as Record<string,unknown> | undefined;
+    if (party && !manuallySet?.supplierGstin) {
+      changes.supplierGstin = party;
+      const name = String(linked[0].fields.vendorName || "");
+      const visibleText = invoice.markdown?.split(/^## Visible Text\s*$/m)[1] || "";
+      if (name && !manuallySet?.vendorName && visibleText.toLowerCase().includes(name.toLowerCase())) changes.vendorName = name;
+    }
+    return changes;
+  }
   if (invoice.type !== "Tax Invoice") return changes;
   const number = String(f.eWayBillNumber ?? "").replace(/\s/g, "");
   if (!/^\d{12}$/.test(number)) return changes;
