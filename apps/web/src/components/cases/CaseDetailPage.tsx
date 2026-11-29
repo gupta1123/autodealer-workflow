@@ -29,6 +29,7 @@ import { CaseConfirmDialog } from "@/components/cases/CaseConfirmDialog";
 import { PdfEvidencePreview } from "@/components/cases/PdfEvidencePreview";
 import {releaseProtectedPreview} from '@/lib/protected-preview';
 import { TallyInReviewPanel } from "@/components/cases/TallyInReviewPanel";
+import { apiFetch as correctionFetch } from "@/lib/api-client";
 import { ExtractedFieldsPanel, type ExtractedFieldItem } from "@/components/cases/ExtractedFieldsPanel";
 import styles from "@/components/cases/CaseDetailPage.module.css";
 import { AnalysisOptionsDialog } from "@/components/workspace/AnalysisOptionsDialog";
@@ -2473,6 +2474,12 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
 
     const dataNode = (
       <ExtractedFieldsPanel
+        key={activeDocument?.id}
+        onCorrect={activeDocument?.correctionVersion ? async (key,value) => {
+          const response=await correctionFetch(`/api/cases/${caseId}/document-correction`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({documentId:activeDocument.id,key,value,version:activeDocument.correctionVersion})});
+          if (!response.ok) throw new Error((await response.json()).error || "Save failed.");
+          setDetail(await fetchCaseDetail(caseId));
+        } : undefined}
         fields={extractedFieldItems}
         lineItemCount={activeDocumentLineItems.length}
         activeComparisonFieldKey={documentFieldComparison?.key || null}

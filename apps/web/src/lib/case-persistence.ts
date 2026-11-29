@@ -72,6 +72,7 @@ export type SavedCaseFile = {
 };
 
 export type SavedCaseDocument = {
+  correctionVersion?: string;
   id: string;
   clientDocumentId: string | null;
   sourceFileName: string | null;

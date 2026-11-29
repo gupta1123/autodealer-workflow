@@ -23,6 +23,7 @@ import {
   isCommercialDocType,
   normalizeExtractedCommercialLineItems,
   recoverPrintedTonneLine,
+  invoiceIdentityEvidence,
   mergeRowsAcrossCopies,
   sanitizeLineItems,
 } from "@/lib/line-items";
@@ -3993,7 +3994,9 @@ export function enrichProcessedDocuments(documents: CaseDoc[]) {
   const withParties = enrichEWayBillParties(withInvoiceEWay);
   const withVehicles = enrichCorroboratedVehicleNumbers(enrichWeighmentVehicleNumbers(withParties));
   const withConsigneeGuard = applyConsigneeBuyerGuardToDocuments(withVehicles);
-  return applyIdentifierQualityGuards(normalizeIdentifierDisplayFields(enrichCommercialAmounts(withConsigneeGuard)));
+  const finished = applyIdentifierQualityGuards(normalizeIdentifierDisplayFields(enrichCommercialAmounts(withConsigneeGuard)));
+  const pages = finished.map(doc => ({type: doc.type, fields: doc.fields, markdown: doc.md}));
+  return finished.map((doc, i) => ({...doc, fields: {...doc.fields, ...invoiceIdentityEvidence(pages[i], pages)}}));
 }
 
 function buildProcessedVerificationResult(

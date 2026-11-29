@@ -1,4 +1,4 @@
-import { recoverPrintedTonneLine, invoiceArtefactIndices, readStoredLineItems } from "@/lib/line-items";
+import { invoiceIdentityEvidence, recoverPrintedTonneLine, invoiceArtefactIndices, readStoredLineItems } from "@/lib/line-items";
 import { extractInvoiceCommercialFieldsFromText } from "@/lib/invoice-commercial-fields";
 import type {
   PurchaseAccountingSettings,
@@ -206,6 +206,7 @@ export type PurchasePostingSource = {
   invoiceGstTdsRate: string;
   invoiceTcsAmount: string;
   invoiceRoundOffAmount: string;
+  supersededInferredRoundOff?: string;
   godownName: string;
   batchName: string;
   lines: PurchasePostingSourceLine[];
@@ -1023,7 +1024,7 @@ export function transportTdsRateForPayee(gstin: unknown) {
 // "Transpotation" occurs on supplier invoices as well as in OCR output.
 // Keep the no-stock-quantity/SAC checks below so goods are never dropped
 // merely because their description mentions transport.
-const FREIGHT_ROW_PATTERN = /\b(?:freight|cartage|carriage|lorry\s+hire|transport(?:ation)?|transpotation)\b/i;
+const FREIGHT_ROW_PATTERN = /\b(?:freight|cartage|carriage|lorry\s+hire|transport(?:ation)?|transpotation|transprot)\b/i;
 
 // A charge row, not goods: named as freight/transport and either without a
 // stock quantity or carrying a transport service code (SAC 9965 / 9967).
@@ -1069,6 +1070,21 @@ function buildSource(
   const taxIncludesRoundOff = printedTax !== null && printedRoundOff && Math.abs(printedRoundOff) <= 100 &&
     splitTaxes.length && splitTaxes.every(pair => pair.every(value => value !== null && value > 0)) &&
     itemTax + printedRoundOff === printedTax && basic + printedTax === moneyPaise(fields.totalAmount);
+  // If the matched e-way bill reconciles at paise precision, use only the
+  // supplier total's sub-rupee rounding against that corroborated total.
+  const matchingBill = documents.filter(d => d.document_type === "E-Way Bill" &&
+    /^\d{12}$/.test(text(fields.eWayBillNumber)) && fieldsOf(d).eWayBillNumber === fields.eWayBillNumber &&
+    fieldsOf(d).referenceInvoiceNumber === fields.invoiceNumber && fieldsOf(d).buyerGstin === fields.buyerGstin &&
+    fieldsOf(d).supplierGstin === fields.supplierGstin);
+  const bill = matchingBill.length === 1 ? fieldsOf(matchingBill[0]) : {};
+  const billTotal = moneyPaise(bill.totalAmount);
+  const invoiceTotal = moneyPaise(fields.totalAmount);
+  const billTax = moneyPaise(bill.taxAmount);
+  const corroboratedRoundOff = !text(fields.roundOffAmount) && !text(commercialFields.roundOffAmount) &&
+    billTotal !== null && invoiceTotal !== null && billTax !== null && printedTax !== null &&
+    moneyPaise(fields.subtotal) !== null && (moneyPaise(fields.subtotal) ?? 0) + printedTax !== invoiceTotal && billTax !== printedTax &&
+    moneyPaise(bill.subtotal) === moneyPaise(fields.subtotal) && (moneyPaise(bill.subtotal) ?? 0) + billTax === billTotal &&
+    Math.abs(invoiceTotal-billTotal)<=50 ? formatPaise(invoiceTotal-billTotal) : null;
   const printedFreight = text(fields.freightAmount) || commercialFields.freightAmount;
   return {
     documentId: document.id,
@@ -1115,7 +1131,8 @@ function buildSource(
     invoiceGstTdsRate:
       text(fields.gstTdsRate) || commercialFields.gstTdsRate,
     invoiceTcsAmount: text(fields.tcsAmount) || commercialFields.tcsAmount,
-    invoiceRoundOffAmount: invoiceRoundOffAmount(fields, commercialFields, lines),
+    supersededInferredRoundOff: corroboratedRoundOff !== null ? invoiceRoundOffAmount(fields, commercialFields, lines) : undefined,
+    invoiceRoundOffAmount: corroboratedRoundOff ?? invoiceRoundOffAmount(fields, commercialFields, lines),
     godownName: packetInventoryText(document, documents, "godown"),
     batchName: packetInventoryText(document, documents, "batch"),
     ewayBill: packetEwayBill(document, documents),
@@ -1697,7 +1714,7 @@ function buildDefaultReview(
     tcsLedgerName: exactMasterName(masters, saved?.tcsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.tcsLedgerName,
     roundOffLedgerName: exactMasterName(masters, saved?.roundOffLedgerName || "", ["ledger"]) || baseReview.roundOffLedgerName,
     roundOffAmount: moneyPaise(source.invoiceRoundOffAmount)
-      ? saved?.roundOffAmount ?? baseReview.roundOffAmount
+      ? (source.supersededInferredRoundOff && moneyPaise(saved?.roundOffAmount) === moneyPaise(source.supersededInferredRoundOff) ? baseReview.roundOffAmount : saved?.roundOffAmount ?? baseReview.roundOffAmount)
       : "",
     tcsReceivable:
       typeof saved?.tcsReceivable === "boolean"
@@ -2077,6 +2094,11 @@ export function preparePurchasePosting(params: {
 }) : PurchasePostingPrepared {
   const blockers: PurchasePostingIssue[] = [];
   const warnings: PurchasePostingIssue[] = [];
+  const pages = params.documents.map(doc => ({type: doc.document_type, fields: fieldsOf(doc), markdown: doc.markdown}));
+  params = {...params, documents: params.documents.map((doc, i) => {
+    const updates = invoiceIdentityEvidence(pages[i], pages);
+    return Object.keys(updates).length ? {...doc, extracted_fields: {...pages[i].fields, ...updates}} : doc;
+  })};
   const canonicalInvoices = getCanonicalInvoiceDocuments(params.documents);
   const invoiceCandidates = getPurchaseInvoiceCandidates(params.documents, params.companyGstin);
 
@@ -2148,6 +2170,15 @@ export function preparePurchasePosting(params: {
     normalizeGstin(params.companyGstin) || source.buyerGstin,
     requestedDocumentId && requestedDocumentId !== invoice.id ? undefined : params.savedReview
   );
+  // An older draft may contain the original OCR value copied into the review.
+  // Refresh that value only when independent page evidence changed it.
+  const original = pages[params.documents.findIndex(doc => doc.id === invoice.id)];
+  if (original) {
+    const corrections = invoiceIdentityEvidence(original,pages);
+    if (corrections.supplierGstin && review.supplierGstin === original.fields.supplierGstin) review.supplierGstin = corrections.supplierGstin;
+    if (corrections.invoiceNumber && review.invoiceNumber === original.fields.invoiceNumber) review.invoiceNumber = corrections.invoiceNumber;
+    if (corrections.documentDate && review.invoiceDate === parseDate(original.fields.documentDate)) review.invoiceDate = corrections.documentDate;
+  }
   review.selectedInvoiceDocumentId = invoice.id;
   warnings.push(...packetConsistencyWarnings(review, params.documents));
   if (review.ewayBill?.record) {
@@ -2708,11 +2739,17 @@ export function preparePurchasePosting(params: {
       ));
     }
   }
-  if (moneyPaise(calculation.gstDifference) !== null && Math.abs(moneyPaise(calculation.gstDifference) ?? 0) > TAX_TOLERANCE_PAISE) {
-    blockers.push(issue("GST_MISMATCH", "GST does not reconcile", `Calculated GST differs from the invoice by ₹${calculation.gstDifference}.`, "tax"));
+  const gstDelta = moneyPaise(calculation.gstDifference) ?? 0;
+  const totalDelta = moneyPaise(calculation.totalDifference) ?? 0;
+  const sharedRoundingDifference = gstDelta === totalDelta && Math.abs(gstDelta) <= 200;
+  if (Math.abs(gstDelta) > TAX_TOLERANCE_PAISE) {
+    const detail = sharedRoundingDifference
+      ? `Invoice GST is ₹${source.invoiceTaxAmount}. Calculated GST is ₹${calculation.gstAmount}. The same ₹${calculation.gstDifference} difference carries into the voucher total. Check the printed tax and round-off before posting.`
+      : `Calculated GST (₹${calculation.gstAmount}) differs from invoice GST (₹${source.invoiceTaxAmount}) by ₹${calculation.gstDifference}.`;
+    blockers.push(issue("GST_MISMATCH", "GST does not reconcile", detail, "tax"));
   }
-  if (moneyPaise(calculation.totalDifference) !== null && Math.abs(moneyPaise(calculation.totalDifference) ?? 0) > TOTAL_TOLERANCE_PAISE) {
-    blockers.push(issue("TOTAL_MISMATCH", "Invoice total does not reconcile", `Calculated payable differs from the invoice by ₹${calculation.totalDifference}.`, "tax"));
+  if (Math.abs(totalDelta) > TOTAL_TOLERANCE_PAISE && !(sharedRoundingDifference && Math.abs(gstDelta) > TAX_TOLERANCE_PAISE)) {
+    blockers.push(issue("TOTAL_MISMATCH", "Invoice total does not reconcile", `Calculated invoice total differs from the supplier invoice by ₹${calculation.totalDifference}.`, "tax"));
   }
   if (moneyPaise(calculation.roundOffAmount) && !review.roundOffLedgerName) {
     blockers.push(issue("ROUND_OFF_LEDGER_REQUIRED", "Round-off ledger missing", "Select an existing round-off ledger.", "tax"));

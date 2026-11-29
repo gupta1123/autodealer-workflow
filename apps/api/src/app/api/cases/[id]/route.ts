@@ -1,3 +1,5 @@
+import { invoiceIdentityEvidence } from "@/lib/line-items";
+import { createHash as correctionHash } from "node:crypto";
 import { withTeamAccess } from '@/lib/access/route-boundary';
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
@@ -561,17 +563,21 @@ async function GETHandler(
         sourceHint: document.source_hint || document.source_file_name || undefined,
       };
     }));
+    const evidencePages = orderedDocuments.map(d => ({type:d.document_type, fields:(d.extracted_fields || {}) as Record<string,unknown>, markdown:d.markdown}));
     const sanitizedDocuments = sanitizedCaseDocuments.map((document, index) => {
       const row = orderedDocuments[index];
       return {
         id: row.id,
         clientDocumentId: row.client_document_id,
+        correctionVersion: correctionHash("sha256").update(JSON.stringify(row.extracted_fields)).digest("hex"),
         sourceFileName: row.source_file_name,
         sourceHint: row.source_hint,
         documentType: row.document_type,
         title: row.title,
         pageCount: row.page_count,
-        extractedFields: sanitizeFieldsForDocType(row.document_type, document.fields, fieldConfiguration),
+        extractedFields: sanitizeFieldsForDocType(row.document_type, {...document.fields, ...invoiceIdentityEvidence(evidencePages[index],evidencePages), ...Object.fromEntries(
+          Object.entries(((row.extracted_fields as Record<string, unknown>)?.__manualCorrections || {}) as Record<string,{value:string}>).map(([key, entry])=>[key,entry.value])
+        )}, fieldConfiguration),
         lineItems: document.lineItems,
         markdown: row.markdown,
         createdAt: row.created_at,

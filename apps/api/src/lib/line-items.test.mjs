@@ -7,7 +7,7 @@ const source = readFileSync(new URL("./line-items.ts", import.meta.url), "utf8")
 const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const { normalizeExtractedCommercialLineItems, invoiceArtefactIndices } = await import(
+const { invoiceIdentityEvidence, normalizeExtractedCommercialLineItems, invoiceArtefactIndices } = await import(
   `data:text/javascript;base64,${Buffer.from(js).toString("base64")}`
 );
 
@@ -108,4 +108,14 @@ test("distinct printed invoice numbers cannot collapse even for nearly identical
     lineItems:[line(1),line(2)],visibleTextPages:[invoicePage("ORIGINAL"),
       invoicePage("DUPLICATE").replace("2026-27/422","2026-27/423")]});
   assert.equal(lines.length,2);
+});
+
+test("supplier identity uses the selected invoice and matching outward bill, preserving manual corrections", () => {
+  const common = {buyerGstin:"27AACCK1502A1ZD",vehicleNumber:"MH48AG6795",eWayBillNumber:"252338344257"};
+  const invoice = {type:"Tax Invoice", fields:{...common,supplierGstin:"27AAECR5971L1ZS"},markdown:"## Visible Text\nGSTIN/UIN: 27BBPPA6393F1ZF\nConsignee"};
+  const bill = {type:"E-Way Bill",fields:common,markdown:"## Visible Text\nFrom\nTo\nGSTIN : 27BBP PA639 3F1ZF\n"};
+  assert.deepEqual(invoiceIdentityEvidence(invoice,[invoice,bill]),{supplierGstin:"27BBPPA6393F1ZF"});
+  assert.deepEqual(invoiceIdentityEvidence(invoice,[invoice,bill,bill]),{});
+  invoice.fields.__manualCorrections={supplierGstin:{value:invoice.fields.supplierGstin}};
+  assert.deepEqual(invoiceIdentityEvidence(invoice,[invoice,bill]),{});
 });

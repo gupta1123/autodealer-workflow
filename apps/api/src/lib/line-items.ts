@@ -1722,3 +1722,36 @@ export function stripStoredLineItems(fields: Record<string, unknown>) {
   delete rest[EXTRACTION_QUALITY_FIELD_KEY];
   return rest as Partial<Record<FieldKey, string>>;
 }
+type EvidencePage = { type: string; fields: Record<string, unknown>; markdown?: string | null };
+
+// Require independent agreement on the same shipment before correcting invoice identity.
+export function invoiceIdentityEvidence(invoice: EvidencePage, packet: EvidencePage[]) {
+  const f = invoice.fields;
+  const changes: Record<string, string> = {};
+  if (invoice.type !== "Tax Invoice") return changes;
+  const number = String(f.eWayBillNumber ?? "").replace(/\s/g, "");
+  if (!/^\d{12}$/.test(number)) return changes;
+  const mates = packet.filter(d => d.type === "E-Way Bill" &&
+    String(d.fields.eWayBillNumber ?? "").replace(/\s/g, "") === number &&
+    f.buyerGstin && d.fields.buyerGstin === f.buyerGstin &&
+    f.vehicleNumber && d.fields.vehicleNumber === f.vehicleNumber);
+  if (mates.length !== 1) return changes;
+  const visible = (text?: string | null) => text?.split(/^## Visible Text\s*$/m)[1] ?? "";
+  const printed = visible(invoice.markdown);
+  const bill = visible(mates[0].markdown);
+  const seller = printed.split(/\b(?:consignee|buyer\s*\(bill to\)|bill to)\b/i)[0]
+    .match(/\bGSTIN(?:\s*\/\s*UIN)?\s*:\s*([0-9A-Z]{15})\b/i)?.[1]?.toUpperCase();
+  const sender = bill.match(/\bFrom\s+(?:To\s+)?GSTIN\s*:\s*([A-Z0-9 ]{15,20})/i)?.[1]?.replace(/ /g,"").trim();
+  if (seller && seller === sender && seller !== f.buyerGstin) changes.supplierGstin = seller;
+  const ref = bill.match(/Document Details:\s*Tax Invoice\s*-\s*([\w/-]+)\s*-\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  const family = (v: string) => v.replace(/\b\d{2}-\d{2}\b/, "FY");
+  if (ref && sender === (changes.supplierGstin || f.supplierGstin) &&
+      family(ref[1]) === family(String(f.invoiceNumber)) && ref[1] !== f.invoiceNumber &&
+      String(f.documentDate).slice(5) === ref[3]+"-"+ref[2]) {
+    changes.invoiceNumber = ref[1];
+    changes.documentDate = ref[4]+"-"+ref[3]+"-"+ref[2];
+  }
+  const manual = f.__manualCorrections as Record<string, unknown> | undefined;
+  for (const k of Object.keys(changes)) if (manual?.[k] || changes[k] === f[k]) delete changes[k];
+  return changes;
+}

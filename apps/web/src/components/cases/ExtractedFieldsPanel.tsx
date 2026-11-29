@@ -13,6 +13,7 @@ export type ExtractedFieldItem = {
 
 export type ExtractedFieldsPanelProps = {
   fields: ExtractedFieldItem[];
+  onCorrect?: (key:string,value:string)=>Promise<void>;
   lineItemCount: number;
   activeComparisonFieldKey: string | null;
   onCompareField: (field: { key: string; label: string }) => void;
@@ -25,7 +26,7 @@ export type ExtractedFieldsPanelProps = {
 };
 
 export function ExtractedFieldsPanel({
-  fields,
+  fields, onCorrect,
   lineItemCount,
   activeComparisonFieldKey,
   onCompareField,
@@ -36,6 +37,11 @@ export function ExtractedFieldsPanel({
   termsContent,
   hasFailureState = false,
 }: ExtractedFieldsPanelProps) {
+  const [editing,setEditing]=React.useState(false);
+  const [key,setKey]=React.useState("");
+  const [value,setValue]=React.useState("");
+  const [busy,setBusy]=React.useState(false);
+  const [message,setMessage]=React.useState("");
   // Group fields by section
   const groupedSections = useMemo(() => {
     const map = new Map<FieldSectionKey, ExtractedFieldItem[]>();
@@ -62,8 +68,15 @@ export function ExtractedFieldsPanel({
       {/* ── Header ── */}
       <div className={styles.splitDataHeader}>
         <h2 className={styles.splitDataTitle}>Extracted data</h2>
+        {onCorrect && fields.length>0 && <button type="button" disabled={busy} onClick={()=>{setEditing(!editing);setKey(fields[0].key);setValue(fields[0].value === "Not detected" ? "" : fields[0].value);setMessage("");}}>{editing?"Cancel":"Correct a field"}</button>}
 
-        {/* ── Optional View Tabs (if line items or terms exist) ── */}
+        {editing && <form onSubmit={async e=>{e.preventDefault();if(!onCorrect||busy)return;setBusy(true);try{await onCorrect(key,value);setEditing(false);setMessage("Correction saved.");}catch(err){setMessage(err instanceof Error?err.message:"Save failed.");}finally{setBusy(false);}}}>
+        <select aria-label="Field to correct" disabled={busy} value={key} onChange={e=>{setKey(e.target.value);const next=fields.find(f=>f.key===e.target.value)?.value;setValue(next==="Not detected"?"":next??"");}}>{fields.map(f=><option key={f.key} value={f.key}>{f.label}</option>)}</select>
+        <input aria-label="Corrected value" disabled={busy} value={value} maxLength={2048} onChange={e=>setValue(e.target.value)}/>
+        <button disabled={busy} type="submit">{busy?"Saving?":"Save correction"}</button>
+      </form>}
+      {message && <span role="status">{message}</span>}
+      {/* ── Optional View Tabs (if line items or terms exist) ── */}
         {(lineItemCount > 0 || termsCount > 0) && (
           <div className={styles.splitDataTabs}>
             <button
