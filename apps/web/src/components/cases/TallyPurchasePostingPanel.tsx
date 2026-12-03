@@ -2095,7 +2095,7 @@ export function TallyPurchasePostingPanel({
       <div className="mx-auto mt-8 max-w-2xl rounded-2xl border border-amber-200 bg-white p-6 shadow-sm">
         <h2 className="text-lg font-semibold text-slate-950">Purchase invoice required</h2>
         <p className="mt-2 text-sm text-slate-600">
-          No readable purchase invoice was found in this case.
+          The saved analysis contains no purchase invoice. Open Documents to check the original PDF.
         </p>
       </div>
     );
@@ -2304,6 +2304,11 @@ export function TallyPurchasePostingPanel({
     : previewPurchaseLedgers.length > 1
       ? "Multiple purchase ledgers"
       : "Purchase ledger not selected";
+  const pendingPreviewCheck = payload.posting?.status === "verification_required"
+    ? "Posting requires verification"
+    : masterValidationPending ? "Checking Tally data"
+    : !review.supplierLedgerName || review.lines.some(line => !line.purchaseLedgerName)
+      ? "Ledger selection incomplete" : "";
   const purchaseReference = review.invoiceNumber
     ? `${review.invoiceNumber} / ${tallyDate(review.invoiceDate)}`
     : "Invoice number / date missing";
@@ -2477,7 +2482,7 @@ export function TallyPurchasePostingPanel({
             <div className="min-w-0 flex-1">
               <strong className="block text-sm">{payload.posting.tallyMasterId ? "Voucher created. Tally master ID " + payload.posting.tallyMasterId : "Voucher status requires verification"}</strong>
               <span className="mt-0.5 block text-xs leading-5 text-amber-800">
-                {payload.posting.lastError || "Refresh after checking the voucher in Tally. Kalika will not create a duplicate voucher."}
+                {payload.posting.lastError?.includes("25 MB connector limit") ? "The last attempt exceeded the installed connector limit of 25 MB. Update that PC to version 1.2.50 or later, then verify in Tally before retrying." : payload.posting.lastError || "Refresh after checking the voucher in Tally. Kalika will not create a duplicate voucher."}
               </span>
             </div>
             <Button className="shrink-0 border-amber-300 bg-white text-amber-900 hover:bg-amber-100" disabled={queueing} onClick={() => void handleVerifyExisting()} size="sm" variant="outline">
@@ -3223,11 +3228,11 @@ export function TallyPurchasePostingPanel({
               ? "border-rose-200 bg-rose-50 text-rose-700"
               : correctionBlockers.length > 0
                 ? "border-amber-200 bg-amber-50 text-amber-700"
-              : hasUnsavedChanges
+              : pendingPreviewCheck || hasUnsavedChanges
                 ? "border-amber-200 bg-amber-50 text-amber-700"
                 : "border-emerald-200 bg-emerald-50 text-emerald-700"
           }`}>
-            {remainingCorrectionBlockers.length > 0 ? (
+            {remainingCorrectionBlockers.length > 0 || pendingPreviewCheck ? (
               <AlertTriangle className="h-3.5 w-3.5" />
             ) : (
               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -3238,7 +3243,7 @@ export function TallyPurchasePostingPanel({
                 ? `${correctionBlockers.length} override${correctionBlockers.length === 1 ? "" : "s"} allowed`
               : hasUnsavedChanges
                 ? "Save to check"
-                : "Accounting checks passed"}
+                : pendingPreviewCheck || "Accounting checks passed"}
           </div>
         </header>
 

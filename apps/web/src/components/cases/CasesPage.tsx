@@ -698,7 +698,7 @@ export function CasesPage() {
                           {/* Invoice */}
                           <TableCell className="px-3 py-2 text-xs text-[#5a5046] font-normal">
                             <span className="block max-w-[180px] truncate" title={item.invoiceNumber || ""}>
-                              {item.invoiceNumber || "—"}
+                              {item.invoiceNumber || (item.status === "accepted" ? "Invoice number missing" : "—")}
                             </span>
                           </TableCell>
 

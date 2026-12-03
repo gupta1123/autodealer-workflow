@@ -5646,7 +5646,8 @@ export async function extractFileDocuments(params: {
     fileDocuments = [document];
   } else if (mimeType === "application/pdf") {
     const textPages = await extractPdfTextPages(bytes.slice());
-    if (analysisMode === "smart_split") {
+    // Standard mode keeps one case, but a packet can still contain multiple documents.
+    if (analysisMode === "smart_split" || textPages.length > 1) {
       await params.onProgress?.(0.02, `Rendering PDF pages (${position})`, { step: "render", done: 0, total: 1 });
 
       const savedGroups = params.checkpoint?.get<PdfDocumentGroup[]>("groups");

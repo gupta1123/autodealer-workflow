@@ -302,6 +302,34 @@ export async function POST(
     return unauthorized(request);
   }
 
+  if (request.headers.get("accept") !== "application/x-packet-job-result") return runPacketJob(request, context);
+  // Heroku times out silent requests while the web dyno is still extracting pages.
+  const encoder = new TextEncoder();
+  let connected = true;
+  const stream = new ReadableStream<Uint8Array>({
+    cancel() { connected = false; },
+    async start(controller) {
+      const send = (value: string) => {
+        if (connected) controller.enqueue(encoder.encode(value));
+      };
+      send(" ");
+      const timer = setInterval(() => send(" "), 10000);
+      try {
+        const response = await runPacketJob(request, context);
+        const detail = response.ok ? "" : (await response.text()).slice(0, 2000);
+        send(JSON.stringify({ status: response.status, detail }));
+      } catch (error) {
+        send(JSON.stringify({ status: 500, detail: error instanceof Error ? error.message : "Job failed" }));
+      } finally {
+        clearInterval(timer);
+        if (connected) controller.close();
+      }
+    },
+  });
+  return new Response(stream, { headers: { "Content-Type": "application/x-packet-job-result", "Cache-Control": "no-store" } });
+}
+
+async function runPacketJob(request: Request, context: { params: Promise<{ id: string }> }) {
   const { id } = await context.params;
   const supabase = createSupabaseAdminClient();
   const now = new Date().toISOString();

@@ -2438,8 +2438,16 @@ async function runJob(job) {
     method: "POST",
     headers: {
       "x-worker-secret": WORKER_SECRET,
+      accept: "application/x-packet-job-result",
     },
   });
+
+  if (response.headers.get("content-type")?.startsWith("application/x-packet-job-result")) {
+    const result = await response.json();
+    if (result.status === 409) return;
+    if (result.status !== 200) throw new Error(result.detail || "Packet analysis failed");
+    return;
+  }
 
   if (response.status === 409) {
     const payload = await response.text().catch(() => "");
