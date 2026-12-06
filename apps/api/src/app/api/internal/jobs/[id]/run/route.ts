@@ -159,8 +159,37 @@ function groupsShareSourceFile(groups: Array<{ group: { sourceFileNames: string[
   return Array.from(counts.values()).some((count) => count >= 2);
 }
 
+function groupsFormMotherBillChain(groups: ReturnType<typeof groupDocumentsForVerification>) {
+  const cleanGstin = (value: string | undefined) => {
+    const cleaned = String(value ?? "").toUpperCase().replace(/[^0-9A-Z]/g, "");
+    return /^\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/.test(cleaned) ? cleaned : "";
+  };
+  const groupParties = groups.map(({ docs }) => {
+    const supplierGstins = new Set<string>();
+    const buyerGstins = new Set<string>();
+    for (const doc of docs) {
+      if (doc.type !== "Invoice" && doc.type !== "Tax Invoice") continue;
+      const supplier = cleanGstin(doc.fields?.supplierGstin);
+      const buyer = cleanGstin(doc.fields?.buyerGstin);
+      if (supplier) supplierGstins.add(supplier);
+      if (buyer) buyerGstins.add(buyer);
+    }
+    return { supplierGstins, buyerGstins };
+  });
+  for (let i = 0; i < groupParties.length; i += 1) {
+    for (let j = 0; j < groupParties.length; j += 1) {
+      if (i === j) continue;
+      for (const buyer of groupParties[i].buyerGstins) {
+        if (groupParties[j].supplierGstins.has(buyer)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function shouldPersistAsSplitCases(groups: ReturnType<typeof groupDocumentsForVerification>) {
   if (groups.length < 2 || !groupsShareSourceFile(groups)) return false;
+  if (groupsFormMotherBillChain(groups)) return false;
   const credibleGroups = groups.filter(({ docs }) => hasCaseAnchorDocument(docs));
   return credibleGroups.length >= 2 && credibleGroups.length === groups.length;
 }

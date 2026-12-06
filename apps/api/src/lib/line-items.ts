@@ -1058,9 +1058,7 @@ function inferTaxModeFromGstins(documentFields: Partial<Record<FieldKey, string>
     return supplierState === buyerState ? "split" : "igst";
   }
 
-  const knownState = buyerState ?? supplierState;
-  if (!knownState) return "unknown";
-  return knownState === HOME_GST_STATE_CODE ? "split" : "igst";
+  return "unknown";
 }
 
 function normalizeGstinForTax(value: string | undefined) {
@@ -1340,7 +1338,7 @@ export function enrichFieldsWithLineItemTaxRates(
       : normalizeKnownGstRate(documentTaxRate) ??
         normalizeKnownGstRate(dominantTotalRate) ??
         normalizeKnownGstRate(parseLineItemNumber(next.taxRate)) ??
-        DEFAULT_GST_RATE;
+        null;
 
   if (modeTaxRate !== null && taxMode === "split") {
     const formattedTaxRate = formatLineItemNumber(modeTaxRate);
@@ -1408,9 +1406,9 @@ function applyTaxModeToLineItem(
   if (taxMode === "unknown") return item;
 
   const totalRate =
-    normalizeKnownGstRate(documentTaxRate) ??
     normalizeKnownGstRate(getLineItemTotalTaxRateForMode(item, taxMode)) ??
-    DEFAULT_GST_RATE;
+    normalizeKnownGstRate(documentTaxRate);
+  if (totalRate === null) return item;
   const next = { ...item };
   setTaxRate(next, "taxRate", totalRate, { correctInconsistent: true });
   const taxableAmount = parseLineItemNumber(next.taxableAmount);

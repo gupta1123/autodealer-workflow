@@ -1857,6 +1857,9 @@ function shouldPreferInvoiceCopyCandidate(candidate: CaseDoc, current: CaseDoc) 
 function areDuplicateInvoiceCopies(left: CaseDoc, right: CaseDoc) {
   const leftInvoice = normalizeInvoiceIdentity(left.fields.invoiceNumber);
   const rightInvoice = normalizeInvoiceIdentity(right.fields.invoiceNumber);
+  if (leftInvoice && rightInvoice && leftInvoice !== rightInvoice) {
+    return false;
+  }
   const invoiceMatches = Boolean(leftInvoice && rightInvoice && leftInvoice === rightInvoice);
   const amountMatches = hasMatchingInvoiceAmount(left, right);
   const gstinMatches = hasMatchingInvoiceGstin(left, right);
@@ -3607,9 +3610,7 @@ function inferTaxModeFromGstins(fields: Partial<Record<FieldKey, string>>): GstT
     return supplierState === buyerState ? "split" : "igst";
   }
 
-  const knownState = buyerState ?? supplierState;
-  if (!knownState) return "unknown";
-  return knownState === HOME_GST_STATE_CODE ? "split" : "igst";
+  return "unknown";
 }
 
 function getLineItemTaxRateForMode(item: CommercialLineItem, taxMode: GstTaxMode) {
@@ -3684,8 +3685,10 @@ function enrichDocumentTaxRateFields(doc: CaseDoc) {
       normalizeKnownGstRate(parseTaxRateField(fields.taxRate)) ??
       normalizeKnownGstRate(getDominantLineItemTaxRateForMode(doc.lineItems, taxMode)) ??
       normalizeKnownGstRate(selectDominantTaxRate(lineRates)) ??
-      normalizeKnownGstRate(totalRate) ??
-      DEFAULT_GST_RATE;
+      normalizeKnownGstRate(totalRate);
+    if (resolvedTotalRate === null) {
+      return doc;
+    }
     changed = setDocumentTaxRateField(fields, "taxRate", resolvedTotalRate) || changed;
 
     if (taxMode === "split") {
@@ -5311,7 +5314,14 @@ async function extractDataFromImagePages(params: {
     }
   );
 
-  const combinedFields = extracted.reduce((acc, current) => ({ ...acc, ...current.fields }), {});
+  const combinedFields = extracted.reduce<Record<string, unknown>>((acc, current) => {
+    for (const [key, value] of Object.entries(current.fields ?? {})) {
+      if (toText(value)) {
+        acc[key] = value;
+      }
+    }
+    return acc;
+  }, {});
   const visibleTextPages = extracted.map((page) => page.visibleText).filter(Boolean);
   const visibleText = visibleTextPages.join("\n");
   const mappedFields = mapFields(combinedFields, params.documentType);

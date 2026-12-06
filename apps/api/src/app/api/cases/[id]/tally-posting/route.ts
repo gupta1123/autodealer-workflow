@@ -167,7 +167,10 @@ function normalizeCompanyName(value: unknown) {
 }
 
 function invoiceBuyerName(documents: PurchasePostingDocumentInput[]) {
-  const invoice = getCanonicalInvoiceDocuments(documents)[0];
+  const canonical = getCanonicalInvoiceDocuments(documents);
+  const candidates = getPurchaseInvoiceCandidates(canonical);
+  const preferred = candidates.find((c) => c.recommended) ?? candidates.find((c) => c.role !== "mother_bill");
+  const invoice = (preferred ? canonical.find((doc) => doc.id === preferred.documentId) : null) ?? canonical[0];
   if (
     !invoice?.extracted_fields ||
     typeof invoice.extracted_fields !== "object" ||
@@ -473,6 +476,7 @@ function livePurchaseMasters(resultValue: unknown): {
         group_path: textValue(row.groupPath) ?? groupPath(row.parent),
         raw_payload: {
           ...raw,
+          ...(row.decimalPlaces !== undefined ? { decimalPlaces: row.decimalPlaces } : {}),
           closingBalance: row.closingBalance ?? raw.closingBalance,
           closingBalanceType: row.closingBalanceType ?? raw.closingBalanceType,
         },
@@ -517,11 +521,20 @@ function purchaseMappingProposals(
 ): PurchaseMappingProposal[] {
   const proposals: PurchaseMappingProposal[] = [];
   const seen = new Set<string>();
-  const masterByName = new Map(
-    context.masters.map((master) => [normalizeCompanyName(master.tally_name), master])
+  const masterByTypeAndName = new Map(
+    context.masters.map((master) => [`${master.master_type}:${normalizeCompanyName(master.tally_name)}`, master])
   );
-  const add = (mappingType: string, sourceKey: string, sourceLabel: string, targetName: unknown) => {
-    const target = masterByName.get(normalizeCompanyName(targetName));
+  const add = (
+    mappingType: string,
+    sourceKey: string,
+    sourceLabel: string,
+    targetName: unknown,
+    allowedTypes: string[] = ["ledger", "gst_ledger", "tax_ledger"]
+  ) => {
+    const normalizedTarget = normalizeCompanyName(targetName);
+    const target = allowedTypes
+      .map((type) => masterByTypeAndName.get(`${type}:${normalizedTarget}`))
+      .find(Boolean);
     const cleanSourceKey = String(sourceKey ?? "").trim().slice(0, 240);
     if (!target || !cleanSourceKey) return;
     const key = `${mappingType}:${normalizeCompanyName(cleanSourceKey)}`;
@@ -564,7 +577,8 @@ function purchaseMappingProposals(
         hsn ? "item_hsn" : "item_description",
         hsn || line.description,
         line.description || hsn || "Invoice item",
-        line.stockItemName
+        line.stockItemName,
+        ["stock_item"]
       );
     }
     // Remembered per HSN, the same key as a Materials row in Settings.
@@ -619,7 +633,7 @@ async function loadContext(
   requestedConnectionId?: string | null,
   requestedCompanyName?: string | null,
   liveMasterResult?: unknown,
-  options: { loadMappings?: boolean } = {}
+  options: { loadMappings?: boolean; permission?: "purchases.view" | "purchases.prepare" | "purchases.post" } = {}
 ): Promise<LoadedContext> {
   const supabase = createSupabaseAdminClient();
   const team = process.env.TEAM_ACCESS_ENFORCEMENT === 'true'
@@ -770,10 +784,11 @@ async function loadContext(
   // Defaults and masters always come from that actual target, never another FY.
   let postingCompanyId = team?.scope.company_id ?? null;
   if (team && connection && companyName) {
+    const requiredPermission = options.permission ?? (request.method === 'GET' ? 'purchases.view' : 'purchases.prepare');
     const target = await supabase.rpc('access_purchase_posting_company', {
       p_actor: ownerUserId, p_org: team.access.organizationId, p_case: caseId,
       p_connection: connection.id, p_company_name: companyName,
-      p_permission: request.method === 'GET' ? 'purchases.view' : 'purchases.prepare',
+      p_permission: requiredPermission,
     });
     // These two refusals are company routing, not missing permissions: say so.
     if (target.error && /Select one verified purchase company|different business from this case/.test(target.error.message || '')) {
@@ -856,14 +871,19 @@ async function hasDuplicateClaim(params: {
   duplicate: string | null;
 }) {
   if (!params.duplicate) return false;
-  const { data, error } = await params.context.supabase
+  let query = params.context.supabase
     .from("purchase_invoice_tally_postings")
     .select("id")
-    .eq("owner_user_id", params.ownerUserId)
     .eq("duplicate_key", params.duplicate)
-    .in("status", ["approved", "queued", "creating", "created"])
+    .in("status", ["approved", "queued", "creating", "created", "verification_required"])
     .neq("case_id", params.context.caseRow.id)
     .limit(1);
+  // In single-user mode scope to owner; in team mode duplicate_key already hashes
+  // company identity so teammates cannot double-post the same invoice.
+  if (process.env.TEAM_ACCESS_ENFORCEMENT !== "true") {
+    query = query.eq("owner_user_id", params.ownerUserId);
+  }
+  const { data, error } = await query;
   if (error) throw error;
   return (data ?? []).length > 0;
 }
@@ -1210,10 +1230,11 @@ async function PATCHHandler(request: Request, contextParam: { params: Promise<{ 
     }
 
     const nextRevision = context.posting ? context.posting.revision + 1 : 1;
+    const isTeamMode = process.env.TEAM_ACCESS_ENFORCEMENT === "true";
     const row = {
       case_id: id,
       invoice_document_id: prepared.source.documentId,
-      owner_user_id: user.id,
+      owner_user_id: context.posting?.owner_user_id ?? user.id,
       connection_id: context.connection?.id ?? null,
       master_sync_run_id: null,
       command_id: null,
@@ -1223,6 +1244,8 @@ async function PATCHHandler(request: Request, contextParam: { params: Promise<{ 
       idempotency_key: null,
       review_patch: {
         ...(ledgerEdit ? reviewToPrepare : compactPurchasePostingReview(defaultsResult?.prepared.review ?? null, prepared.review)),
+        selectedInvoiceDocumentId: prepared.source.documentId,
+        ...(prepared.review.voucherDate ? { voucherDate: prepared.review.voucherDate } : {}),
         ...(context.postingCompanyId ? { postingCompanyId: context.postingCompanyId } : {}),
       },
       approved_payload_hash: null,
@@ -1231,26 +1254,30 @@ async function PATCHHandler(request: Request, contextParam: { params: Promise<{ 
       verification_status: null,
       last_error: null,
     };
-    const result = context.posting
-      ? await context.supabase
-          .from("purchase_invoice_tally_postings")
-          .update(row)
-          .eq("id", context.posting.id)
-          .eq("revision", context.posting.revision)
-          .eq("status", context.posting.status)
-          .eq("owner_user_id", user.id)
-          .select("*")
-          .maybeSingle()
-      : await context.supabase
+    const updateQuery = context.posting
+      ? (() => {
+          let q = context.supabase
+            .from("purchase_invoice_tally_postings")
+            .update(row)
+            .eq("id", context.posting.id)
+            .eq("revision", context.posting.revision)
+            .eq("status", context.posting.status);
+          if (!isTeamMode) q = q.eq("owner_user_id", user.id);
+          return q.select("*").maybeSingle();
+        })()
+      : context.supabase
           .from("purchase_invoice_tally_postings")
           .insert(row)
           .select("*")
           .single();
+    const result = await updateQuery;
     if (result.error?.code === "23505" || (!result.error && !result.data)) {
       return jsonWithCors(request, { error: "Another save changed this voucher. Reopen it before editing." }, { status: 409 });
     }
     if (result.error) throw result.error;
-    if (mappingProposals.length > 0) {
+    // Only persist learned company defaults when the save is a deliberate ledger edit
+    // or passes validation without blockers, so broken drafts do not poison shared defaults.
+    if (mappingProposals.length > 0 && (ledgerEdit || prepared.blockers.length === 0)) {
       const { error: mappingError } = await context.supabase
         .from("tally_mapping_settings")
         .upsert(
@@ -1290,6 +1317,9 @@ async function PATCHHandler(request: Request, contextParam: { params: Promise<{ 
     });
   } catch (error) {
     const denied=accessFailureResponse(request,error);if(denied)return denied;
+    if (serializeError(error) === "CASE_NOT_FOUND") {
+      return jsonWithCors(request, { error: "Case not found." }, { status: 404 });
+    }
     if (serializeError(error) === "TALLY_CONNECTION_NOT_FOUND") {
       return jsonWithCors(request, { error: "The selected Tally connection is unavailable." }, { status: 409 });
     }
@@ -1315,9 +1345,9 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
     if (body.action === "verify_existing") {
       const requestedConnectionId = typeof body.connectionId === "string" ? body.connectionId : null;
       const requestedCompanyName = typeof body.companyName === "string" ? body.companyName : null;
-      const initial = await loadContext(request, id, user.id, requestedConnectionId, requestedCompanyName);
+      const initial = await loadContext(request, id, user.id, requestedConnectionId, requestedCompanyName, undefined, { permission: "purchases.post" });
       const context = initial.posting?.connection_id
-        ? await loadContext(request, id, user.id, initial.posting.connection_id, requestedCompanyName)
+        ? await loadContext(request, id, user.id, initial.posting.connection_id, requestedCompanyName, undefined, { permission: "purchases.post" })
         : initial;
       if (!context.posting || context.posting.status !== "verification_required" || !context.posting.command_id) {
         return jsonWithCors(request, { error: "This Purchase voucher is not awaiting verification." }, { status: 409 });
@@ -1390,7 +1420,7 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
         return jsonWithCors(request, { error: "The live Tally master read is incomplete or stale." }, { status: 409 });
       }
       const savedReview = asSavedReview(context.posting?.review_patch);
-      const first = await prepareContext(context, user.id, savedReview, { checkDuplicate: false });
+      const first = await prepareContext(context, user.id, savedReview, { checkDuplicate: true });
       const draft = first.prepared.review;
       if (!draft) return jsonWithCors(request, responseBody(context, first.prepared, {
         includeMasterOptions: body.compactResponse !== true,
@@ -1436,7 +1466,7 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
           };
         }),
       };
-      const final = await prepareContext(context, user.id, matchedReview, { checkDuplicate: false });
+      const final = await prepareContext(context, user.id, matchedReview, { checkDuplicate: true });
       return jsonWithCors(request, {
         ...responseBody(context, final.prepared, {
           includeMasterOptions: body.compactResponse !== true,
@@ -1525,10 +1555,11 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
       user.id,
       requestedConnectionId,
       requestedCompanyName,
-      body.liveMasters
+      body.liveMasters,
+      { permission: "purchases.post" }
     );
     const context = initial.posting?.connection_id && isPostingLocked(initial.posting.status)
-      ? await loadContext(request, id, user.id, initial.posting.connection_id, requestedCompanyName, body.liveMasters)
+      ? await loadContext(request, id, user.id, initial.posting.connection_id, requestedCompanyName, body.liveMasters, { permission: "purchases.post" })
       : initial;
     if (!context.posting) {
       return jsonWithCors(request, { error: "Save the Tally review before approving it." }, { status: 409 });
@@ -1554,6 +1585,22 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
     if (!prepared.source || !prepared.review || !prepared.tallyPayload) {
       return jsonWithCors(request, { error: "This case does not have one eligible invoice." }, { status: 409 });
     }
+    // Only explicitly allowlisted policy-controlled blockers may be overridden from
+    // the client. Never permit bypassing duplicate, accounting-balance, missing-master,
+    // case-acceptance, or e-way/duplicate-line blockers.
+    const OVERRIDABLE_BLOCKER_CODES = new Set([
+      "COMPANY_IDENTITY_REQUIRED",
+      "COMPANY_GSTIN_INVALID",
+      "BUYER_GSTIN_REQUIRED",
+      "SUPPLIER_GSTIN_REQUIRED",
+      "BUYER_COMPANY_GSTIN_MISMATCH",
+      "SUPPLIER_LEDGER_GSTIN_MISMATCH",
+      "HSN_MAPPING_REQUIRED",
+      "STOCK_ITEM_HSN_MISMATCH",
+      "STOCK_ITEM_UNIT_MISMATCH",
+      "SOURCE_DOCUMENT_REQUIRED",
+      "TALLY_MASTERS_STALE",
+    ]);
     const allowedBlockerKeys = new Set(
       Array.isArray(body.allowedBlockerKeys)
         ? body.allowedBlockerKeys.filter(
@@ -1563,9 +1610,10 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
     );
     const blockerKey = (blocker: typeof prepared.blockers[number]) =>
       `${blocker.code}:${blocker.lineId ?? blocker.scope}`;
-    // The reviewer must complete the reference or explicitly turn off recording.
     for (const blocker of prepared.blockers) {
-      if (blocker.code.startsWith("EWAY_BILL_") || blocker.code === "POSSIBLE_DUPLICATE_LINE") allowedBlockerKeys.delete(blockerKey(blocker));
+      if (!OVERRIDABLE_BLOCKER_CODES.has(blocker.code)) {
+        allowedBlockerKeys.delete(blockerKey(blocker));
+      }
     }
     const allowedBlockers = prepared.blockers.filter((blocker) => allowedBlockerKeys.has(blockerKey(blocker)));
     const unallowedBlockers = prepared.blockers.filter((blocker) => !allowedBlockerKeys.has(blockerKey(blocker)));
@@ -1766,6 +1814,9 @@ async function POSTHandler(request: Request, contextParam: { params: Promise<{ i
     });
   } catch (error) {
     const denied=accessFailureResponse(request,error);if(denied)return denied;
+    if (serializeError(error) === "CASE_NOT_FOUND") {
+      return jsonWithCors(request, { error: "Case not found." }, { status: 404 });
+    }
     if (serializeError(error) === "TALLY_CONNECTION_NOT_FOUND") {
       return jsonWithCors(request, { error: "The selected Tally connection is unavailable." }, { status: 409 });
     }

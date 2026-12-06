@@ -59,7 +59,7 @@ function amountNearLabel(
     const tail = `${match[1] ?? ""}`.replace(/\b\d+(?:\.\d+)?\s*%/g, " ");
     const isRateOnly = /\bRATE\b/i.test(context);
     const currency = tail.match(
-      /(?:INR|RS\.?|₹|â‚¹)\s*([+-]?\s*[\d,]+(?:\.\d{1,2})?)/i
+      /(?:INR|RS\.?|₹)\s*([+-]?\s*[\d,]+(?:\.\d{1,2})?)/i
     );
     if (currency?.[1]) {
       const value = cleanAmount(currency[1]);
@@ -111,8 +111,16 @@ function invoiceDateFromText(source: string) {
     if (iso) return iso[1];
     const numeric = value.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
     if (numeric) {
-      const year = numeric[3].length === 2 ? `20${numeric[3]}` : numeric[3];
-      return `${year}-${numeric[2].padStart(2, "0")}-${numeric[1].padStart(2, "0")}`;
+      const day = Number(numeric[1]);
+      const month = Number(numeric[2]);
+      const year = Number(numeric[3].length === 2 ? `20${numeric[3]}` : numeric[3]);
+      const probe = new Date(Date.UTC(year, month - 1, day));
+      if (
+        month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
+        probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day
+      ) {
+        return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      }
     }
     const named = value.match(/^(\d{1,2})[\s./-]+([A-Za-z]+)[\s,./-]+(\d{2,4})$/);
     if (named) {
@@ -144,8 +152,11 @@ function rateNearLabel(source: string, labelPattern: string) {
 function sumAmounts(values: string[]) {
   const present = values.filter(Boolean);
   if (!present.length) return "";
-  const total = present.reduce((sum, value) => sum + Number(value), 0);
-  return Number.isFinite(total) ? String(Math.round(total * 100) / 100) : "";
+  const totalPaise = present.reduce((sum, value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? sum + Math.round(parsed * 100) : sum;
+  }, 0);
+  return String(totalPaise / 100);
 }
 
 export function extractInvoiceCommercialFieldsFromText(
@@ -158,9 +169,9 @@ export function extractInvoiceCommercialFieldsFromText(
     amountNearLabel(source, "(?:TOTAL\\s+)?GST\\s+AMOUNT") ||
     amountNearLabel(source, "(?:TOTAL\\s+)?TAX\\s+AMOUNT");
   const componentTaxAmount = sumAmounts([
-    amountNearLabel(source, "CGST"),
-    amountNearLabel(source, "SGST"),
-    amountNearLabel(source, "IGST"),
+    amountNearLabel(source, "CGST(?!\\s*TDS\\b)"),
+    amountNearLabel(source, "SGST(?!\\s*TDS\\b)"),
+    amountNearLabel(source, "IGST(?!\\s*TDS\\b)"),
   ]);
 
   return {
@@ -175,10 +186,11 @@ export function extractInvoiceCommercialFieldsFromText(
     freightAmount:
       amountNearLabel(source, "TRANSPORTATION\\s+INWARD") ||
       amountNearLabel(source, "FREIGHT(?:\\s+AMOUNT)?") ||
-      amountNearLabel(source, "TRANSPORT(?:ATION)?\\s+CHARGES?"),
+      amountNearLabel(source, "TRANSPORT(?:ATION)?\\s+(?:CHARGES?|ON\\s+SALES)") ||
+      amountNearLabel(source, "TRANSPROT(?:ATION)?\\s+(?:CHARGES?|ON\\s+SALES)"),
     freightGstRate: rateNearLabel(
       source,
-      "TRANSPORTATION\\s+INWARD|FREIGHT|TRANSPORT(?:ATION)?\\s+CHARGES?"
+      "TRANSPORTATION\\s+INWARD|FREIGHT|TRANSPORT(?:ATION)?\\s+(?:CHARGES?|ON\\s+SALES)|TRANSPROT(?:ATION)?\\s+(?:CHARGES?|ON\\s+SALES)"
     ),
     tds194qAmount:
       amountNearLabel(source, "TDS\\s+PAYABLE[^\\r\\n]{0,30}194Q") ||

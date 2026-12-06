@@ -11,7 +11,8 @@ export function purchaseCompletion(success: boolean, result: Record<string, unkn
   const alreadyInTally = success && result.alreadyInTally === true;
   const verifiedAbsent = result.verifiedAbsent === true || result.voucherCreated === false;
   const uncertaintyReason = text(result.uncertaintyReason);
-  const verificationStatus = text(verification.verificationStatus) || uncertaintyReason;
+  const rawVerificationStatus = text(verification.verificationStatus) || uncertaintyReason;
+  const verificationStatus = !success && rawVerificationStatus === 'missing' ? 'error' : rawVerificationStatus;
   const verified = success && (verificationStatus === 'verified' || alreadyInTally);
   const voucherNumber = verifiedAbsent ? null : text(verification.voucherNumber) || text(result.voucherNumber);
   const rawId = verification.masterId ?? verification.voucherId ?? result.lastVchId;
@@ -20,7 +21,7 @@ export function purchaseCompletion(success: boolean, result: Record<string, unkn
   const differences = Array.isArray(verification.differences)
     ? verification.differences.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).slice(0, 5).map(v => v.trim().slice(0, 300)) : [];
   return {
-    verified, alreadyInTally, voucherNumber, masterId, guid,
+    verified, alreadyInTally, verifiedAbsent, voucherNumber, masterId, guid,
     uncertainWrite: result.uncertainWrite === true,
     uncertaintyReason,
     verificationStatus: alreadyInTally ? 'already_in_tally' : verificationStatus,

@@ -200,8 +200,7 @@ export async function POST(
       .select("*")
       .eq("id", commandId)
       .eq("connection_id", connection.id)
-      .in("status", process.env.TEAM_ACCESS_ENFORCEMENT === 'true'
-        ? ["claimed", "queued", "succeeded", "failed"] : ["claimed", "queued"])
+      .in("status", ["claimed", "queued", "succeeded", "failed"])
       .maybeSingle();
 
     if (pendingCommandError) throw pendingCommandError;
@@ -262,7 +261,7 @@ export async function POST(
         type:pendingCommand.command_type,success,result,error:errorMessage});
       return jsonWithCors(request,{command:serializeTallyBridgeCommand(completed as TallyBridgeCommandRow)});
     }
-    if (!['claimed', 'queued'].includes(pendingCommand.status)) {
+    if (!['claimed', 'queued'].includes(pendingCommand.status) && !(isPurchaseVoucher && pendingCommand.status === 'failed')) {
       return jsonWithCors(request, { error: 'This command is already terminal.' }, { status: 409 });
     }
 
@@ -295,7 +294,7 @@ export async function POST(
       })
       .eq("id", commandId)
       .eq("connection_id", connection.id)
-      .in("status", ["claimed", "queued"])
+      .in("status", isPurchaseVoucher ? ["claimed", "queued", "failed"] : ["claimed", "queued"])
         // Return only the id here. The full command payload was already read
         // above; returning it again made result callbacks unnecessarily large
         // and could hit Supabase statement timeouts for voucher commands.
@@ -473,11 +472,12 @@ export async function POST(
         verificationStatus === "mismatch" ||
         verificationStatus === "ambiguous"
       );
+      const verificationOnly = commandPayload.verificationOnly === true;
       const postingStatus = verified
         ? "created"
-        : commandPayload.verificationOnly === true && success && verificationStatus === "missing"
+        : verificationOnly && success && verificationStatus === "missing"
           ? "ready_for_approval"
-        : correctionRequired
+        : verificationOnly || correctionRequired
           ? "verification_required"
           : "failed";
       const voucherNumber = verifiedAbsent
@@ -501,21 +501,26 @@ export async function POST(
       ));
 
       if (postingId) {
+        const postingPatch: Record<string, unknown> = {
+          status: postingStatus,
+          command_id: postingStatus === "ready_for_approval" ? null : commandId,
+          tally_voucher_number: voucherNumber,
+          tally_master_id: masterId,
+          tally_guid: tallyGuid,
+          verified_at: verified ? now : null,
+          verification_status: alreadyInTally ? "already_in_tally" : verificationStatus,
+          last_error: verified ? null : purchaseVerificationError(errorMessage, verification),
+        };
+        if (postingStatus === "ready_for_approval") {
+          postingPatch.tally_created_at = null;
+        } else if (voucherWasCreated && !alreadyInTally) {
+          postingPatch.tally_created_at = now;
+        } else if (!verificationOnly) {
+          postingPatch.tally_created_at = null;
+        }
         const { error: postingUpdateError } = await supabase
           .from("purchase_invoice_tally_postings")
-          .update({
-            status: postingStatus,
-            command_id: postingStatus === "ready_for_approval" ? null : commandId,
-            tally_voucher_number: voucherNumber,
-            tally_master_id: masterId,
-            tally_guid: tallyGuid,
-            tally_created_at: postingStatus === "ready_for_approval"
-              ? null
-              : voucherWasCreated && !alreadyInTally ? now : null,
-            verified_at: verified ? now : null,
-            verification_status: alreadyInTally ? "already_in_tally" : verificationStatus,
-            last_error: verified ? null : purchaseVerificationError(errorMessage, verification),
-          })
+          .update(postingPatch)
           .eq("id", postingId)
           .eq("owner_user_id", connection.owner_user_id)
           .eq("command_id", commandId);

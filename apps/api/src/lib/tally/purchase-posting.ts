@@ -7,10 +7,29 @@ import type {
 } from "@/lib/purchase-accounting-settings";
 import type { CommercialLineItem } from "@/types/pipeline";
 import {
+  calculateExactProductPaise,
+  calculateLineTaxablePaise,
   calculatePurchaseVoucher,
+  calculateScrapGstTds,
+  decimalPlaces,
+  derivePurchaseTaxMode,
   GST_STATE_NAMES,
+  GST_TDS_CONTRACT_THRESHOLD_PAISE,
+  isIsoCalendarDate,
+  isPurchaseTaxLedgerIdentity,
+  isWithholdingLedgerIdentity,
+  istTodayIsoDate,
+  normalizeGstin,
+  normalizeHsn,
+  normalizeMasterKey,
+  normalizePurchaseUnit,
+  postingQuantityForLine,
   purchaseRateBasisPoints,
   PURCHASE_CALCULATION_VERSION,
+  SCRAP_GST_TDS_EFFECTIVE_DATE,
+  stateCodeFromGstin,
+  validGstin,
+  weightToKilograms,
 } from "@autodealer/shared/lib/purchase-voucher";
 
 export type PurchasePostingStatus =
@@ -285,8 +304,6 @@ type PurchasePostingReviewPatch = Omit<Partial<PurchasePostingReview>, "lines"> 
 const TAX_TOLERANCE_PAISE = 0;
 const TOTAL_TOLERANCE_PAISE = 0;
 const MAX_ROUND_OFF_PAISE = 100;
-const SCRAP_GST_TDS_EFFECTIVE_DATE = "2024-10-10";
-const GST_TDS_CONTRACT_THRESHOLD_PAISE = 250_000 * 100;
 const DEFAULT_PURCHASE_VALIDATION_POLICY: PurchaseValidationPolicy = {
   companyGstinMissing: "warn",
   companyGstinInvalid: "warn",
@@ -322,20 +339,6 @@ function normalizeKey(value: unknown) {
   return text(value).toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
-function normalizeGstin(value: unknown) {
-  return text(value).toUpperCase().replace(/[^0-9A-Z]/g, "");
-}
-
-function normalizeHsn(value: unknown) {
-  const digits = text(value).replace(/\D/g, "");
-  return digits.slice(0, 8);
-}
-
-function stateCodeFromGstin(value: unknown) {
-  const gstin = normalizeGstin(value);
-  return /^\d{2}/.test(gstin) ? gstin.slice(0, 2) : null;
-}
-
 export function normalizePurchasePostingDate(value: unknown) {
   const raw = text(value);
   if (!raw) return "";
@@ -361,14 +364,7 @@ export function normalizePurchasePostingDate(value: unknown) {
 
 const parseDate = normalizePurchasePostingDate;
 
-function isValidIsoDate(value: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month - 1 &&
-    date.getUTCDate() === day;
-}
+const isValidIsoDate = isIsoCalendarDate;
 
 function parseScaled(value: unknown, scale: number) {
   const normalized = text(value).replace(/,/g, "").replace(/[^0-9.+-]/g, "");
@@ -414,93 +410,10 @@ function sum(values: Array<number | null>) {
 }
 
 function calculateLineTaxable(line: PurchasePostingReviewLine) {
-  const explicit = moneyPaise(line.taxableAmount);
-  if (explicit !== null) return explicit;
-  const quantity = quantityMillis(line.quantity);
-  const rate = moneyPaise(line.rate);
-  if (quantity === null || rate === null) return null;
-  return Math.round((quantity * rate) / 1000);
+  return calculateLineTaxablePaise(line);
 }
 
-function normalizeUnit(value: unknown) {
-  const normalized = normalizeKey(value);
-  if (["mt", "mts", "metricton", "metrictons", "tonne", "tonnes"].includes(normalized)) {
-    return "metricton";
-  }
-  return normalized;
-}
-
-// Units that convert into each other by a power of ten: family plus the power of ten of
-// one unit in the family's base (kg, piece, litre, metre). Tally gets the quantity in the
-// stock item's own unit; an invoice unit Tally does not know (e.g. "KG" when the company
-// has only "KGS") would otherwise be stored wrongly.
-const UNIT_SCALES: Record<string, { family: string; exponent: number }> = {
-  ...Object.fromEntries(["g", "gm", "gms", "gram", "grams", "grm", "grms"].map((unit) => [unit, { family: "mass", exponent: -3 }])),
-  ...Object.fromEntries(["kg", "kgs", "kilo", "kilos", "kilogram", "kilograms"].map((unit) => [unit, { family: "mass", exponent: 0 }])),
-  ...Object.fromEntries(["qtl", "qtls", "quintal", "quintals"].map((unit) => [unit, { family: "mass", exponent: 2 }])),
-  ...Object.fromEntries(["mt", "mts", "metricton", "metrictons", "ton", "tons", "tonne", "tonnes"].map((unit) => [unit, { family: "mass", exponent: 3 }])),
-  ...Object.fromEntries(["no", "nos", "number", "numbers", "pc", "pcs", "piece", "pieces", "unit", "units", "ea", "each"].map((unit) => [unit, { family: "count", exponent: 0 }])),
-  ...Object.fromEntries(["ml", "mlt", "mls", "millilitre", "milliliter"].map((unit) => [unit, { family: "volume", exponent: -3 }])),
-  ...Object.fromEntries(["l", "ltr", "ltrs", "litre", "litres", "liter", "liters"].map((unit) => [unit, { family: "volume", exponent: 0 }])),
-  ...Object.fromEntries(["mm"].map((unit) => [unit, { family: "length", exponent: -3 }])),
-  ...Object.fromEntries(["cm"].map((unit) => [unit, { family: "length", exponent: -2 }])),
-  ...Object.fromEntries(["m", "mtr", "mtrs", "metre", "metres", "meter", "meters"].map((unit) => [unit, { family: "length", exponent: 0 }])),
-};
-
-function unitScale(value: unknown) {
-  return UNIT_SCALES[normalizeKey(value)] ?? null;
-}
-
-// Moves the decimal point of a plain decimal string without floating-point error.
-function shiftDecimal(value: string, places: number) {
-  const plain = value.replace(/,/g, "").trim();
-  const match = plain.match(/^(\d*)(?:\.(\d*))?$/);
-  if (!match || (!match[1] && !match[2])) return null;
-  const digits = `${match[1]}${match[2] ?? ""}`;
-  let point = match[1].length + places;
-  let padded = digits;
-  if (point < 0) {
-    padded = `${"0".repeat(-point)}${padded}`;
-    point = 0;
-  }
-  if (point > padded.length) padded = padded.padEnd(point, "0");
-  const integer = padded.slice(0, point).replace(/^0+(?=\d)/, "") || "0";
-  const fraction = padded.slice(point).replace(/0+$/, "");
-  return fraction ? `${integer}.${fraction}` : integer;
-}
-
-function decimalPlaces(value: string) {
-  return value.replace(/,/g, "").split(".")[1]?.length ?? 0;
-}
-
-type PostingQuantity = {
-  quantity: string;
-  rate: string;
-  unit: string;
-  converted: boolean;
-};
-
-// The quantity, rate and unit sent to Tally for a line: the stock item's own unit,
-// converted from the invoice unit when both are the same kind (25,320 KG at 37 becomes
-// 25.32 MTS at 37,000; the amount is unchanged). null when the units cannot be converted.
-function postingQuantityForLine(
-  line: Pick<PurchasePostingReviewLine, "quantity" | "rate" | "unit">,
-  stockUnit: string | null | undefined
-): PostingQuantity | null {
-  const unchanged = { quantity: line.quantity, rate: line.rate, unit: line.unit, converted: false };
-  if (!stockUnit) return unchanged;
-  if (normalizeUnit(stockUnit) === normalizeUnit(line.unit)) {
-    return { ...unchanged, unit: stockUnit };
-  }
-  const from = unitScale(line.unit);
-  const to = unitScale(stockUnit);
-  if (!from || !to || from.family !== to.family) return null;
-  const shift = from.exponent - to.exponent;
-  const quantity = shiftDecimal(line.quantity, shift);
-  const rate = shiftDecimal(line.rate, -shift);
-  if (quantity === null || rate === null) return null;
-  return { quantity, rate, unit: stockUnit, converted: shift !== 0 || normalizeKey(stockUnit) !== normalizeKey(line.unit) };
-}
+const normalizeUnit = normalizePurchaseUnit;
 
 function materialFromHsn(hsnValue: string) {
   const hsn = normalizeHsn(hsnValue);
@@ -547,14 +460,7 @@ const PACKET_WEIGHT_TOLERANCE = 0.01;
 const PACKET_EWAY_DATE_TOLERANCE_DAYS = 3;
 
 function kilograms(quantity: unknown, unit: unknown) {
-  const value = quantityMillis(quantity);
-  if (value === null || value <= 0) return null;
-  const amount = value / 1000;
-  const normalizedUnit = text(unit).toLowerCase().replace(/[^a-z]/g, "");
-  if (/^(mt|mts|metricton|metrictons|ton|tons|tonne|tonnes)$/.test(normalizedUnit)) return amount * 1000;
-  if (/^(kg|kgs|kilogram|kilograms)$/.test(normalizedUnit)) return amount;
-  if (!normalizedUnit) return amount < 100 ? amount * 1000 : amount;
-  return null;
+  return weightToKilograms(quantity, unit);
 }
 
 function formatRupees(paise: number) {
@@ -1026,13 +932,17 @@ export function transportTdsRateForPayee(gstin: unknown) {
 // merely because their description mentions transport.
 const FREIGHT_ROW_PATTERN = /\b(?:freight|cartage|carriage|lorry\s+hire|transport(?:ation)?|transpotation|transprot)\b/i;
 
-// A charge row, not goods: named as freight/transport and either without a
-// stock quantity or carrying a transport service code (SAC 9965 / 9967).
+// A charge row, not goods: either carries a transport service code (SAC 9965 / 9967)
+// without a stock quantity (so OCR typos like "Transprot on Sales" are still caught),
+// or is named as freight/transport without a stock quantity or with SAC 9965 / 9967.
 function isFreightChargeRow(item: CommercialLineItem, line: PurchasePostingSourceLine) {
-  if (!FREIGHT_ROW_PATTERN.test(`${text(item.description)} ${text(item.rawText)}`)) return false;
   if (!((moneyPaise(line.taxableAmount) ?? 0) > 0)) return false;
   const quantity = Number(String(line.quantity).replace(/,/g, ""));
-  return !(quantity > 0) || /^996[57]/.test(line.hsn);
+  const hasStockQuantity = Number.isFinite(quantity) && quantity > 0;
+  const hasTransportSac = /^996[57]/.test(line.hsn);
+  if (hasTransportSac && !hasStockQuantity) return true;
+  if (!FREIGHT_ROW_PATTERN.test(`${text(item.description)} ${text(item.rawText)}`)) return false;
+  return !hasStockQuantity || hasTransportSac;
 }
 
 function buildSource(
@@ -1266,7 +1176,7 @@ export function dedupeLedgerMasters(masters: PurchasePostingMasterInput[]) {
 
   for (const master of masters) {
     if (!LEDGER_MASTER_TYPES.has(master.master_type)) continue;
-    const key = normalizeKey(master.tally_name);
+    const key = normalizeMasterKey(master.tally_name);
     if (!key) continue;
     const existing = byName.get(key);
     if (!existing || ledgerMasterPriority(master) < ledgerMasterPriority(existing)) {
@@ -1282,12 +1192,14 @@ function exactMasterName(
   name: string,
   allowedTypes?: string[]
 ) {
-  const normalized = normalizeKey(name);
-  if (!normalized) return "";
-  return activeMasters(masters).find((master) =>
-    (!allowedTypes || allowedTypes.includes(master.master_type)) &&
-    normalizeKey(master.tally_name) === normalized
-  )?.tally_name ?? "";
+  const exact = normalizeMasterKey(name);
+  if (!exact) return "";
+  const active = activeMasters(masters).filter((master) => !allowedTypes || allowedTypes.includes(master.master_type));
+  const exactMatch = active.find((master) => normalizeMasterKey(master.tally_name) === exact);
+  if (exactMatch) return exactMatch.tally_name;
+  const loose = normalizeKey(name);
+  const looseMatches = active.filter((master) => normalizeKey(master.tally_name) === loose);
+  return looseMatches.length === 1 ? looseMatches[0].tally_name : "";
 }
 
 function mappingTargetIsLive(
@@ -1295,24 +1207,27 @@ function mappingTargetIsLive(
   masters: PurchasePostingMasterInput[],
   allowedTypes?: string[]
 ) {
-  const targetKey = normalizeKey(mapping.target_master_key ?? "");
-  const targetName = normalizeKey(mapping.target_master_name);
+  const rawTargetKey = text(mapping.target_master_key ?? "");
+  const targetKey = normalizeKey(rawTargetKey);
+  const rawSuffix = rawTargetKey.includes(":") ? rawTargetKey.slice(rawTargetKey.indexOf(":") + 1) : rawTargetKey;
+  const keySuffix = normalizeKey(rawSuffix);
+  const targetName = normalizeMasterKey(mapping.target_master_name);
   const candidates = activeMasters(masters).filter((master) =>
     (!allowedTypes || allowedTypes.includes(master.master_type)) &&
     (!mapping.target_master_type || master.master_type === mapping.target_master_type)
   );
-  if (!targetKey) return candidates.filter((master) => normalizeKey(master.tally_name) === targetName).length === 1;
+  if (!targetKey) return candidates.filter((master) => normalizeMasterKey(master.tally_name) === targetName).length === 1;
   const exactIdentityMatches = candidates.filter((master) => {
     const identities = [master.master_key, master.tally_guid]
       .filter(Boolean)
       .map((value) => normalizeKey(value));
-    const keySuffix = targetKey.includes(":") ? targetKey.slice(targetKey.indexOf(":") + 1) : targetKey;
-    return identities.includes(targetKey) || identities.includes(keySuffix);
+    return identities.includes(targetKey) || (Boolean(keySuffix) && identities.includes(keySuffix));
   });
   if (exactIdentityMatches.length > 0) return exactIdentityMatches.length === 1;
   // Legacy name-only mappings are safe only when the name is unique in the
   // current company and master type. Never guess between duplicate ledgers.
-  return targetKey === targetName && candidates.filter((master) => normalizeKey(master.tally_name) === targetName).length === 1;
+  return targetKey === normalizeKey(mapping.target_master_name) &&
+    candidates.filter((master) => normalizeMasterKey(master.tally_name) === targetName).length === 1;
 }
 
 function mappedName(
@@ -1512,33 +1427,38 @@ function buildDefaultReview(
   // ledger visible so the browser includes it in the next live validation;
   // FREIGHT_LEDGER_REQUIRED still blocks posting until Tally supplies it.
   const configuredFreightName = configuredFreight?.target_master_name?.trim() || '';
+  const hasLoadedMasters = activeMasters(masters).length > 0;
+  const preserveSavedMaster = (savedName: string | undefined, allowedTypes: string[], fallback: string) => {
+    const trimmed = savedName?.trim() || "";
+    const live = exactMasterName(masters, trimmed, allowedTypes);
+    if (live) return live;
+    // When masters have not loaded yet (e.g. initial GET or offline connector),
+    // preserve saved selections instead of silently wiping them to "".
+    if (!hasLoadedMasters && trimmed) return trimmed;
+    return fallback;
+  };
   const savedLineValues = Array.isArray(saved?.lines) ? saved.lines : [];
   const savedLines = new Map(savedLineValues.map((line) => [line.lineId, line]));
   const lines = source.lines.map((line) => {
     const prior = savedLines.get(line.lineId);
     const material = materialFromHsn(prior?.hsn || line.hsn);
     const stockItem =
-      exactMasterName(masters, prior?.stockItemName || "", ["stock_item"]) ||
-      mappedItemHsnName(masters, mappings, prior?.hsn || line.hsn) ||
-      exactMasterName(masters, line.description, ["stock_item"]) ||
-      exactMasterName(masters, material.suggestedStockItem, ["stock_item"]) ||
-      (() => {
-        const hsn = normalizeHsn(prior?.hsn || line.hsn);
-        const matches = activeMasters(masters).filter((master) =>
-          master.master_type === "stock_item" && hsn && normalizeHsn(master.hsn_code) === hsn
-        );
-        return matches.length === 1 ? matches[0].tally_name : "";
-      })();
+      preserveSavedMaster(
+        prior?.stockItemName,
+        ["stock_item"],
+        mappedItemHsnName(masters, mappings, prior?.hsn || line.hsn) ||
+          exactMasterName(masters, line.description, ["stock_item"]) ||
+          exactMasterName(masters, material.suggestedStockItem, ["stock_item"]) ||
+          (() => {
+            const hsn = normalizeHsn(prior?.hsn || line.hsn);
+            const matches = activeMasters(masters).filter((master) =>
+              master.master_type === "stock_item" && hsn && normalizeHsn(master.hsn_code) === hsn
+            );
+            return matches.length === 1 ? matches[0].tally_name : "";
+          })()
+      );
     const savedUnit = prior?.unit ?? "";
-    const invoiceUnit =
-      line.unit ||
-      savedUnit;
-    const reviewedUnit =
-      savedUnit &&
-      line.unit &&
-      normalizeUnit(savedUnit) !== normalizeUnit(line.unit)
-        ? savedUnit
-        : invoiceUnit;
+    const reviewedUnit = savedUnit || line.unit;
     return {
       lineId: line.lineId,
       description: prior?.description ?? line.description,
@@ -1549,13 +1469,17 @@ function buildDefaultReview(
       taxableAmount: prior?.taxableAmount ?? line.taxableAmount,
       taxRate: normalizedRate(prior?.taxRate ?? line.taxRate ?? source.invoiceTaxRate),
       stockItemName: stockItem,
-      purchaseLedgerName:
-        exactMasterName(masters, prior?.purchaseLedgerName || "", ["ledger"]) ||
-        purchaseLedgerForLine(masters, mappings, material.material, localPurchase, prior?.hsn || line.hsn),
-      godownName:
-        exactMasterName(masters, prior?.godownName || "", ["godown"]) ||
+      purchaseLedgerName: preserveSavedMaster(
+        prior?.purchaseLedgerName,
+        ["ledger"],
+        purchaseLedgerForLine(masters, mappings, material.material, localPurchase, prior?.hsn || line.hsn)
+      ),
+      godownName: preserveSavedMaster(
+        prior?.godownName,
+        ["godown"],
         exactMasterName(masters, source.godownName, ["godown"]) ||
-        mappedName(masters, mappings, "godown", "purchase", ["godown"]),
+          mappedName(masters, mappings, "godown", "purchase", ["godown"])
+      ),
       batchName: prior?.batchName ?? source.batchName,
     };
   });
@@ -1596,7 +1520,7 @@ function buildDefaultReview(
     selectedInvoiceDocumentId: source.documentId,
     invoiceNumber: source.invoiceNumber,
     invoiceDate: source.invoiceDate,
-    voucherDate: new Date().toISOString().slice(0, 10),
+    voucherDate: istTodayIsoDate(),
     supplierName: source.supplierName,
     supplierGstin: source.supplierGstin,
     buyerName: source.buyerName,
@@ -1677,10 +1601,10 @@ function buildDefaultReview(
     lines,
     invoiceDate: parseDate(saved?.invoiceDate) || baseReview.invoiceDate,
     voucherDate: parseDate(saved?.voucherDate) || baseReview.voucherDate,
-    supplierLedgerName: exactMasterName(masters, saved?.supplierLedgerName || "", ["ledger"]) || baseReview.supplierLedgerName,
-    cgstLedgerName: exactMasterName(masters, saved?.cgstLedgerName || "", ["ledger", "gst_ledger", "tax_ledger"]) || baseReview.cgstLedgerName,
-    sgstLedgerName: exactMasterName(masters, saved?.sgstLedgerName || "", ["ledger", "gst_ledger", "tax_ledger"]) || baseReview.sgstLedgerName,
-    igstLedgerName: exactMasterName(masters, saved?.igstLedgerName || "", ["ledger", "gst_ledger", "tax_ledger"]) || baseReview.igstLedgerName,
+    supplierLedgerName: preserveSavedMaster(saved?.supplierLedgerName, ["ledger"], baseReview.supplierLedgerName),
+    cgstLedgerName: preserveSavedMaster(saved?.cgstLedgerName, ["ledger", "gst_ledger", "tax_ledger"], baseReview.cgstLedgerName),
+    sgstLedgerName: preserveSavedMaster(saved?.sgstLedgerName, ["ledger", "gst_ledger", "tax_ledger"], baseReview.sgstLedgerName),
+    igstLedgerName: preserveSavedMaster(saved?.igstLedgerName, ["ledger", "gst_ledger", "tax_ledger"], baseReview.igstLedgerName),
     freightAmount: moneyPaise(source.invoiceFreightAmount)
       ? saved?.freightAmount ?? baseReview.freightAmount
       : "",
@@ -1688,13 +1612,11 @@ function buildDefaultReview(
       ? normalizedRate(saved?.freightGstRate ?? baseReview.freightGstRate)
       : "",
     freightLedgerName: exactMasterName(masters, saved?.freightLedgerName || "", ["ledger"]) || saved?.freightLedgerName?.trim() || baseReview.freightLedgerName,
-    tds194qLedgerName:
-      exactMasterName(masters, saved?.tds194qLedgerName || saved?.tdsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.tds194qLedgerName,
-    transportTdsLedgerName:
-      exactMasterName(masters, saved?.transportTdsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.transportTdsLedgerName,
-    cgstTdsLedgerName: exactMasterName(masters, saved?.cgstTdsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.cgstTdsLedgerName,
-    sgstTdsLedgerName: exactMasterName(masters, saved?.sgstTdsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.sgstTdsLedgerName,
-    igstTdsLedgerName: exactMasterName(masters, saved?.igstTdsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.igstTdsLedgerName,
+    tds194qLedgerName: preserveSavedMaster(saved?.tds194qLedgerName || saved?.tdsLedgerName, ["ledger", "tax_ledger"], baseReview.tds194qLedgerName),
+    transportTdsLedgerName: preserveSavedMaster(saved?.transportTdsLedgerName, ["ledger", "tax_ledger"], baseReview.transportTdsLedgerName),
+    cgstTdsLedgerName: preserveSavedMaster(saved?.cgstTdsLedgerName, ["ledger", "tax_ledger"], baseReview.cgstTdsLedgerName),
+    sgstTdsLedgerName: preserveSavedMaster(saved?.sgstTdsLedgerName, ["ledger", "tax_ledger"], baseReview.sgstTdsLedgerName),
+    igstTdsLedgerName: preserveSavedMaster(saved?.igstTdsLedgerName, ["ledger", "tax_ledger"], baseReview.igstTdsLedgerName),
     tds194qRate: normalizedRate(saved?.tds194qRate || saved?.tdsRate || baseReview.tds194qRate),
     applyTds194q:
       typeof saved?.applyTds194q === "boolean"
@@ -1711,8 +1633,8 @@ function buildDefaultReview(
       typeof saved?.applyGstTds === "boolean"
         ? saved.applyGstTds
         : baseReview.applyGstTds,
-    tcsLedgerName: exactMasterName(masters, saved?.tcsLedgerName || "", ["ledger", "tax_ledger"]) || baseReview.tcsLedgerName,
-    roundOffLedgerName: exactMasterName(masters, saved?.roundOffLedgerName || "", ["ledger"]) || baseReview.roundOffLedgerName,
+    tcsLedgerName: preserveSavedMaster(saved?.tcsLedgerName, ["ledger", "tax_ledger"], baseReview.tcsLedgerName),
+    roundOffLedgerName: preserveSavedMaster(saved?.roundOffLedgerName, ["ledger"], baseReview.roundOffLedgerName),
     roundOffAmount: moneyPaise(source.invoiceRoundOffAmount)
       ? (source.supersededInferredRoundOff && moneyPaise(saved?.roundOffAmount) === moneyPaise(source.supersededInferredRoundOff) ? baseReview.roundOffAmount : saved?.roundOffAmount ?? baseReview.roundOffAmount)
       : "",
@@ -1753,24 +1675,11 @@ function selectedMaster(
   ) ?? null;
 }
 
-function validGstin(value: string) {
-  return /^\d{2}[0-9A-Z]{13}$/.test(normalizeGstin(value));
-}
-
 function isPurchaseTaxLedger(
   master: PurchasePostingMasterInput | null,
   dutyHead: "cgst" | "sgst" | "igst"
 ) {
-  if (!master) return false;
-  const identity = masterIdentity(master).toLowerCase();
-  const dutyIdentity = dutyHead === "cgst"
-    ? /\bcgst\b|central\s+tax/
-    : dutyHead === "sgst"
-      ? /\bsgst\b|state\s+tax/
-      : /\bigst\b|integrated\s+tax/;
-  return dutyIdentity.test(identity) && !(
-    /\b(output|sales)\b/.test(identity) && !/\b(input|itc|purchase)\b/.test(identity)
-  );
+  return Boolean(master && isPurchaseTaxLedgerIdentity(masterIdentity(master), dutyHead));
 }
 
 function mappingSelects(
@@ -1789,16 +1698,7 @@ function isWithholdingLedger(
   master: PurchasePostingMasterInput | null,
   role: "194q" | "transport" | "cgst_tds" | "sgst_tds" | "igst_tds" | "tcs"
 ) {
-  if (!master) return false;
-  const identity = masterIdentity(master);
-  const withholding = /\b(tds|tcs)\b|withholding|tax\s+(?:deducted|collected)/i.test(identity);
-  if (!withholding) return false;
-  if (role === "194q") return /194q|0[.]?10/i.test(identity);
-  if (role === "transport") return /transport|freight|goods\s+carriage/i.test(identity);
-  if (role === "cgst_tds") return /cgst|central\s+tax/i.test(identity);
-  if (role === "sgst_tds") return /sgst|state\s+tax/i.test(identity);
-  if (role === "igst_tds") return /igst|integrated\s+tax/i.test(identity);
-  return /\btcs\b|tax\s+collected/i.test(identity);
+  return Boolean(master && isWithholdingLedgerIdentity(masterIdentity(master), role));
 }
 
 function issue(
@@ -2405,9 +2305,7 @@ export function preparePurchasePosting(params: {
           line.lineId
         ));
       }
-      const numericQuantity = Number(line.quantity.replace(/,/g, ""));
-      const numericRate = Number(line.rate.replace(/,/g, ""));
-      const calculatedTaxable = moneyPaise(String(numericQuantity * numericRate));
+      const calculatedTaxable = calculateExactProductPaise(line.quantity, line.rate);
       if (calculatedTaxable === null) {
         blockers.push(issue(
           "LINE_PRECISION_UNSUPPORTED",
@@ -2725,11 +2623,6 @@ export function preparePurchasePosting(params: {
     if (!transportTdsMaster || (!isWithholdingLedger(transportTdsMaster, "transport") && !mappingSelects(params.masters, params.mappings ?? [], "tds_ledger", ["transport", "goods_transport"], review.transportTdsLedgerName))) {
       blockers.push(withholdingLedgerIssue("TRANSPORT_TDS_LEDGER_REQUIRED", "Transport TDS ledger missing", "goods-transport TDS", "transport", review.transportTdsLedgerName, params.masters));
     }
-  }
-  if (tcsReceivableActive) {
-    if (!review.tcsLedgerName || !hasMaster(params.masters, review.tcsLedgerName, ["ledger", "tax_ledger"])) {
-      blockers.push(issue("TCS_LEDGER_REQUIRED", "TCS ledger missing", "Select the configured TCS Receivable ledger.", "tax"));
-    }
     if (moneyPaise(calculation.transportTdsDifference) !== 0) {
       blockers.push(issue(
         "TRANSPORT_TDS_MISMATCH",
@@ -2737,6 +2630,11 @@ export function preparePurchasePosting(params: {
         `The extracted deduction differs from ${review.transportTdsRate}% of freight by ₹${calculation.transportTdsDifference}. Correct the extracted invoice before posting.`,
         "tax"
       ));
+    }
+  }
+  if (tcsReceivableActive) {
+    if (!review.tcsLedgerName || !hasMaster(params.masters, review.tcsLedgerName, ["ledger", "tax_ledger"])) {
+      blockers.push(issue("TCS_LEDGER_REQUIRED", "TCS ledger missing", "Select the configured TCS Receivable ledger.", "tax"));
     }
   }
   const gstDelta = moneyPaise(calculation.gstDifference) ?? 0;
@@ -2946,6 +2844,12 @@ export function compactPurchasePostingReview(
     .filter((key) => key !== "lines");
 
   for (const key of scalarKeys) {
+    if (key === "ewayBill") {
+      if (JSON.stringify(reviewed.ewayBill ?? null) !== JSON.stringify(base.ewayBill ?? null)) {
+        patch.ewayBill = reviewed.ewayBill;
+      }
+      continue;
+    }
     if (reviewed[key] !== base[key]) {
       (patch as Record<string, unknown>)[key] = reviewed[key];
     }

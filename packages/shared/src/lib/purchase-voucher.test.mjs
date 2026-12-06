@@ -3,11 +3,30 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 
-const source = readFileSync(new URL("./purchase-voucher.ts", import.meta.url), "utf8");
-const javascript = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-}).outputText;
-const calculator = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
+function transpileDataUrl(fileUrl, overrides = {}) {
+  let source = readFileSync(fileUrl, "utf8");
+  for (const [specifier, replacement] of Object.entries(overrides)) {
+    source = source.replaceAll(`"${specifier}"`, `"${replacement}"`).replaceAll(`'${specifier}'`, `'${replacement}'`);
+  }
+  const js = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return `data:text/javascript;base64,${Buffer.from(js).toString("base64")}`;
+}
+
+const masterKeysUrl = transpileDataUrl(new URL("./purchase-voucher/master-keys.ts", import.meta.url));
+const unitsUrl = transpileDataUrl(new URL("./purchase-voucher/units.ts", import.meta.url), {
+  "./master-keys": masterKeysUrl,
+});
+const mathUrl = transpileDataUrl(new URL("./purchase-voucher/math.ts", import.meta.url), {
+  "./master-keys": masterKeysUrl,
+});
+const barrelUrl = transpileDataUrl(new URL("./purchase-voucher.ts", import.meta.url), {
+  "./purchase-voucher/master-keys": masterKeysUrl,
+  "./purchase-voucher/units": unitsUrl,
+  "./purchase-voucher/math": mathUrl,
+});
+const calculator = await import(barrelUrl);
 
 function input(overrides = {}) {
   return {
@@ -218,4 +237,47 @@ test("Bharat Steel rounded split tax reconciles both printed totals", () => {
   assert.equal(actual.sgstAmount, "95920.00");
   assert.equal(actual.totalDifference, "0.00");
   assert.equal(calculator.calculatePurchaseVoucher({...invoice, invoiceTotal: "1257620.40"}).cgstAmount, "95920.20");
+});
+
+test("zero sourceTransportTdsAmount falls back to calculated transport TDS instead of suppressing it", () => {
+  const result = calculator.calculatePurchaseVoucher(input({
+    freightAmount: "45000.00",
+    freightGstRate: "18",
+    transportTdsEnabled: true,
+    sourceTransportTdsAmount: "0.00",
+    transportTdsRate: "1",
+  }));
+  assert.equal(result.transportTdsAmount, "450.00");
+  assert.equal(result.transportTdsDifference, "0.00");
+});
+
+test("normalizeMasterKey preserves decimals so Input CGST 2.5% and Input CGST 25% do not collide", () => {
+  assert.notEqual(
+    calculator.normalizeMasterKey("Input CGST 2.5%"),
+    calculator.normalizeMasterKey("Input CGST 25%")
+  );
+  assert.equal(
+    calculator.normalizeMasterKey("  Input  CGST  2.5% "),
+    calculator.normalizeMasterKey("input cgst 2.5%")
+  );
+});
+
+test("weightToKilograms extracts embedded units from weighbridge netWeight strings", () => {
+  assert.equal(calculator.weightToKilograms("50 KG", ""), 50);
+  assert.equal(calculator.weightToKilograms("120 MT", ""), 120_000);
+  assert.equal(calculator.weightToKilograms("24.150 MTS", ""), 24_150);
+  assert.equal(calculator.weightToKilograms("24.150", ""), 24_150);
+});
+
+test("calculateExactProductPaise avoids IEEE-754 float noise", () => {
+  assert.equal(calculator.calculateExactProductPaise("27.9", "38200"), 106_578_000);
+  assert.equal(calculator.calculateExactProductPaise("19.99", "100"), 199_900);
+  assert.equal(calculator.calculateExactProductPaise("1,234.567", "10.005"), 1_235_184);
+});
+
+test("istTodayIsoDate converts UTC midnight boundary to IST calendar date", () => {
+  // 2026-12-06 19:00 UTC is 2026-12-07 00:30 IST.
+  assert.equal(calculator.istTodayIsoDate(new Date("2026-12-06T19:00:00Z")), "2026-12-07");
+  // 2026-12-06 18:00 UTC is 2026-12-06 23:30 IST.
+  assert.equal(calculator.istTodayIsoDate(new Date("2026-12-06T18:00:00Z")), "2026-12-06");
 });

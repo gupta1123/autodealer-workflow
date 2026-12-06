@@ -99,7 +99,9 @@ function nameSimilarity(left: unknown, right: unknown, dropLegalSuffixes = false
 }
 
 function uniqueMasters(masters: PurchasePostingMasterInput[]) {
-  return Array.from(new Map(masters.map((master) => [compact(master.tally_name), master])).values());
+  return Array.from(
+    new Map(masters.map((master) => [String(master.tally_name ?? "").trim().replace(/\s+/g, " ").toLowerCase(), master])).values()
+  );
 }
 
 function unresolved(reason: string, candidates: string[] = []): PurchaseMasterSuggestion {
@@ -137,11 +139,19 @@ function stockItemSuggestion(
   const lineUnit = compact(line.unit);
   const exactNames = candidates.filter((master) => compact(master.tally_name) === compact(line.description));
   if (exactNames.length === 1) return direct(exactNames[0], 1, "Unique exact stock-item name in live Tally.");
+  const unitFamily = (value: unknown) => {
+    const key = compact(value);
+    if (["g", "gm", "gms", "gram", "grams", "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms", "qtl", "qtls", "quintal", "quintals", "mt", "mts", "metricton", "metrictons", "ton", "tons", "tonne", "tonnes"].includes(key)) {
+      return "mass";
+    }
+    return key;
+  };
+  const lineUnitFamily = unitFamily(line.unit);
   const exactHsn = lineHsn
     ? candidates.filter((master) => compact(master.hsn_code) === lineHsn)
     : [];
   const exactHsnAndUnit = lineUnit
-    ? exactHsn.filter((master) => compact(master.unit_name) === lineUnit)
+    ? exactHsn.filter((master) => compact(master.unit_name) === lineUnit || unitFamily(master.unit_name) === lineUnitFamily)
     : exactHsn;
   if (
     exactHsnAndUnit.length === 1 &&
@@ -155,7 +165,9 @@ function stockItemSuggestion(
     const unit = compact(master.unit_name);
     const nameScore = nameSimilarity(line.description, master.tally_name);
     const hsnScore = lineHsn && hsn ? (lineHsn === hsn ? 1 : lineHsn.startsWith(hsn) || hsn.startsWith(lineHsn) ? 0.65 : 0) : 0;
-    const unitScore = lineUnit && unit ? (lineUnit === unit ? 1 : 0) : 0;
+    const unitScore = lineUnit && unit
+      ? (lineUnit === unit ? 1 : unitFamily(unit) === lineUnitFamily ? 0.9 : 0)
+      : 0;
     return {
       master,
       score: nameScore * 0.55 + hsnScore * 0.35 + unitScore * 0.1,
@@ -188,17 +200,22 @@ function purchaseLedgerSuggestion(
     const identity = `${master.tally_name} ${master.group_path ?? ""} ${master.parent_name ?? ""}`;
     return PURCHASE_SIGNAL.test(identity) && !PURCHASE_EXCLUSIONS.test(identity);
   });
-  const local = Boolean(line.supplierStateCode && line.buyerStateCode && line.supplierStateCode === line.buyerStateCode);
+  const hasTerritory = Boolean(line.supplierStateCode && line.buyerStateCode);
+  const local = hasTerritory && line.supplierStateCode === line.buyerStateCode;
   const ranked = rankNames(candidates.map((master) => {
     const identity = `${master.tally_name} ${master.group_path ?? ""} ${master.parent_name ?? ""}`;
     let score = nameSimilarity(line.description, identity) * 0.76;
     if (/\bpurchase\b/i.test(identity)) score += 0.14;
-    const interstate = /\b(interstate|outside|o\.?m\.?s\.?)\b/i.test(identity);
-    const localSignal = /\b(local|indigenous|m\.?s\.?)\b/i.test(identity);
-    if (local && localSignal) score += 0.1;
-    if (!local && interstate) score += 0.1;
-    if (local && interstate) score -= 0.18;
-    if (!local && localSignal && !interstate) score -= 0.08;
+    if (hasTerritory) {
+      const interstate = /\b(interstate|outside|o\.?m\.?s\.?)\b/i.test(identity);
+      // Do not treat "M.S. Scrap" (Mild Steel) as Maharashtra State when interstate is also present.
+      const localSignal = /\b(local|indigenous|intra\s*-?\s*state)\b/i.test(identity) ||
+        (!interstate && /\bm\.?s\.?\s+scrap\s+purchase\b/i.test(identity));
+      if (local && localSignal) score += 0.1;
+      if (!local && interstate) score += 0.1;
+      if (local && interstate) score -= 0.18;
+      if (!local && localSignal && !interstate) score -= 0.08;
+    }
     return { master, score };
   }));
   const best = ranked[0];
@@ -219,18 +236,25 @@ export function suggestSupplierLedger(input: {
 }): SupplierLedgerSuggestion {
   const supplierGstin = normalizeGstin(input.supplierGstin);
   const ledgers = uniqueMasters(input.ledgers);
+  const isPartyGroup = (master: PurchasePostingMasterInput) => {
+    const group = `${master.group_path ?? ""} ${master.parent_name ?? ""}`;
+    return !/\b(bank|cash|sales|purchase|tax|tds|tcs|gst|round[ -]?off)\b/i.test(group);
+  };
   const exactGstin = supplierGstin
-    ? ledgers.filter((master) => normalizeGstin(master.gstin) === supplierGstin)
+    ? ledgers.filter((master) => normalizeGstin(master.gstin) === supplierGstin && isPartyGroup(master))
     : [];
   if (exactGstin.length === 1) {
     return { matchType: "direct_match", ledgerName: exactGstin[0].tally_name, candidateLedgerNames: [], confidence: 1, reason: "Unique GSTIN match in live Tally." };
+  }
+  const creditorGstin = exactGstin.filter((master) => /creditor/i.test(`${master.group_path ?? ""} ${master.parent_name ?? ""}`));
+  if (creditorGstin.length === 1) {
+    return { matchType: "direct_match", ledgerName: creditorGstin[0].tally_name, candidateLedgerNames: [], confidence: 0.99, reason: "Unique Sundry Creditor GSTIN match in live Tally." };
   }
 
   const eligible = ledgers.filter((master) => {
     const candidateGstin = normalizeGstin(master.gstin);
     if (supplierGstin && candidateGstin && candidateGstin !== supplierGstin) return false;
-    const group = `${master.group_path ?? ""} ${master.parent_name ?? ""}`;
-    return !/\b(bank|cash|sales|purchase|tax|tds|tcs|gst|round[ -]?off)\b/i.test(group);
+    return isPartyGroup(master);
   });
   const exactNames = eligible.filter((master) => compact(master.tally_name, true) === compact(input.supplierName, true));
   if (exactNames.length === 1) {

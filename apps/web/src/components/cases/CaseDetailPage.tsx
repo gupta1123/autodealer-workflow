@@ -28,7 +28,6 @@ import {
 import { CaseConfirmDialog } from "@/components/cases/CaseConfirmDialog";
 import { PdfEvidencePreview } from "@/components/cases/PdfEvidencePreview";
 import {releaseProtectedPreview} from '@/lib/protected-preview';
-import { TallyInReviewPanel } from "@/components/cases/TallyInReviewPanel";
 import { apiFetch as correctionFetch } from "@/lib/api-client";
 import { ExtractedFieldsPanel, type ExtractedFieldItem } from "@/components/cases/ExtractedFieldsPanel";
 import styles from "@/components/cases/CaseDetailPage.module.css";
@@ -1246,7 +1245,6 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
   const [decisionStatus, setDecisionStatus] = useState<"idle" | "updating" | "error">("idle");
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [pendingDecision, setPendingDecision] = useState<CaseDecision | null>(null);
-  const [isTallyReviewOpen, setIsTallyReviewOpen] = useState(false);
 
   const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("preview");
@@ -2672,28 +2670,6 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
           }}
         />
 
-        <Dialog open={isTallyReviewOpen} onOpenChange={setIsTallyReviewOpen}>
-          <DialogContent className={styles.tallyReviewDialog}>
-            <DialogHeader className={styles.tallyReviewDialogHeader}>
-              <DialogTitle className={styles.tallyReviewDialogTitle}>Approved case · Tally review</DialogTitle>
-              <DialogDescription className={styles.tallyReviewDialogDescription}>
-                Review the prepared Purchase voucher and posting status without leaving the case workspace.
-              </DialogDescription>
-            </DialogHeader>
-            <div className={styles.tallyReviewDialogBody}>
-              {isTallyReviewOpen ? (
-                <TallyInReviewPanel
-                  caseId={caseId}
-                  onViewOriginal={(documentId) => {
-                    setActiveDocumentId(documentId);
-                    setActiveTab("preview");
-                    setIsTallyReviewOpen(false);
-                  }}
-                />
-              ) : null}
-            </div>
-          </DialogContent>
-        </Dialog>
       </AppShell>
     );
   }

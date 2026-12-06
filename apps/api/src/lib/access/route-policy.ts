@@ -29,7 +29,7 @@ export function userRoutePolicy(path: string, method: string, action?: string, c
   if ((m=path.match(/^\/api\/cases\/([^/]+)(?:\/(.*))?$/))) {
     const tail=m[2]||'';
     if (tail==='approval') return resource('case',m[1],read?'purchases.view':action==='prepare'?'purchases.prepare':action==='submit'?'purchases.submit':'purchases.approve',!read);
-    if (tail==='tally-posting') return resource('case',m[1],read?'purchases.view':method==='POST'&&action==='approve_and_queue'?'purchases.post':'purchases.prepare',method==='POST');
+    if (tail==='tally-posting') return resource('case',m[1],read?'purchases.view':method==='POST'&&(action==='approve_and_queue'||action==='verify_existing')?'purchases.post':'purchases.prepare',method==='POST');
     if (!tail && method==='PATCH') return resource('case',m[1],action==='restore'?'purchases.recycle':'purchases.approve',true);
     if (!tail && method==='DELETE') return resource('case',m[1],action==='permanent'?'purchases.delete':'purchases.recycle',true);
     if (['','files','analysis','analysis/status','mismatches','tally-readiness'].includes(tail)||/^mismatches\/[^/]+$/.test(tail)) return resource('case',m[1],read?'purchases.view':'purchases.prepare');

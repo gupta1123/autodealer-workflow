@@ -29,6 +29,22 @@ import { assertBankDocumentScope } from './agent/bank-document-scope.mjs';
 import { buildTargetedMastersXml } from "./targeted-masters.mjs";
 import { readScopedOpenBills } from "./open-bill-discovery.mjs";
 import { AGENT_CAPABILITIES, AGENT_PROTOCOL_VERSION, AGENT_VERSION, jobClassForCommand } from "./agent/protocol.mjs";
+import { purchasePayloadMasterNames } from "./purchase/allocations.mjs";
+import { buildPurchaseVoucherXml as buildPurchaseVoucherXmlModule } from "./purchase/voucher-xml.mjs";
+import {
+  existingPurchaseVoucherAttachmentDifferences as existingPurchaseVoucherAttachmentDifferencesModule,
+  isPurchaseSourceDocumentVerified,
+  purchaseDuplicateSearchRange as purchaseDuplicateSearchRangeModule,
+  purchaseVoucherFinancialYearRange as purchaseVoucherFinancialYearRangeModule,
+  purchaseVoucherReadbackComparison as purchaseVoucherReadbackComparisonModule,
+  verifyPurchaseVoucherInTally as verifyPurchaseVoucherInTallyModule,
+} from "./purchase/readback.mjs";
+import {
+  downloadTrustedDocument as downloadTrustedDocumentModule,
+  materializePurchaseSourceDocument as materializePurchaseSourceDocumentModule,
+  sharedPurchaseDocumentFileName,
+} from "./purchase/document-storage.mjs";
+import { postPurchaseVoucher as postPurchaseVoucherModule } from "./purchase/poster.mjs";
 
 const BRIDGE_VERSION = AGENT_VERSION;
 const MAX_COMMANDS_PER_CYCLE = 50;
@@ -71,14 +87,6 @@ const INSTALLATION_ID_PATH = path.join(CONFIG_DIR, "installation-id");
 const LEGACY_CONFIG_PATH = path.join(LEGACY_CONFIG_DIR, "config.json");
 const LEGACY_INSTALLATION_ID_PATH = path.join(LEGACY_CONFIG_DIR, "installation-id");
 const MAX_NATIVE_DEBIT_NOTE_PDF_BYTES = 5 * 1024 * 1024;
-const MAX_PURCHASE_SOURCE_PDF_BYTES = 50 * 1024 * 1024;
-const PURCHASE_DOCUMENT_UDFS = {
-  path: { name: "KalikaSourceDocumentPath", index: 30001 },
-  name: { name: "KalikaSourceDocumentName", index: 30002 },
-  sha256: { name: "KalikaSourceDocumentSha256", index: 30003 },
-  id: { name: "KalikaSourceDocumentId", index: 30004 },
-  vehicle: { name: "KalikaVehicleNumber", index: 30005 },
-};
 const DEFAULT_TALLY_DATA_ROOT = path.join(process.env.PUBLIC || "C:\\Users\\Public", "TallyPrime", "data");
 const CURRENT_FILE = fileURLToPath(import.meta.url);
 let cachedTrustedCaCertificates = null;
@@ -364,19 +372,23 @@ function cleanXmlText(value) {
 }
 
 function getTagText(block, tagName) {
-  const match = block.match(new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "i"));
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = block.match(new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "i"));
   return match ? cleanXmlText(match[1]) : null;
 }
 
 function getUdfTagText(block, tagName) {
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Match exact scalar tag (not outer `.LIST` wrapper tags whose `.` previously matched `\b`).
   const match = block.match(
-    new RegExp(`<(?:UDF:)?${tagName}\\b[^>]*>([\\s\\S]*?)<\\/(?:UDF:)?${tagName}>`, "i")
+    new RegExp(`<(?:UDF:)?${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:UDF:)?${escaped}>`, "i")
   );
   return match ? cleanXmlText(match[1]) : null;
 }
 
 function getTagTexts(block, tagName) {
-  const matches = [...block.matchAll(new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "gi"))];
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matches = [...block.matchAll(new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "gi"))];
   return matches.map((match) => cleanXmlText(match[1])).filter(Boolean);
 }
 
@@ -387,7 +399,8 @@ function getAttribute(block, attributeName) {
 
 function extractBlocks(xml, tagName) {
   const blocks = [];
-  const regex = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "gi");
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`, "gi");
   let match = regex.exec(xml);
 
   while (match) {
@@ -518,7 +531,8 @@ function buildLedgerBalanceExportXml({ companyName, ledgerName, dateFrom, dateTo
 }
 
 function tallyFormulaString(value) {
-  return `"${String(value ?? "").replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+  // Backslashes are literal in Tally TDL string literals; do not double them.
+  return `"${String(value ?? "").replaceAll('"', '\\"')}"`;
 }
 
 function buildRequestedLedgerFormula(ledgerNames, methodNames = ["$LedgerName"]) {
@@ -730,8 +744,9 @@ function isLikelyEducationalModeDateRestriction(voucherDate, error) {
 }
 
 function explainVoucherTallyError(outcome, payload) {
-  if (!outcome?.success && isLikelyEducationalModeDateRestriction(payload?.voucherDate, outcome?.error)) {
-    const displayDate = toDisplayDate(payload.voucherDate);
+  const effectiveDate = payload?.voucherDate || payload?.supplierInvoiceDate;
+  if (!outcome?.success && effectiveDate && isLikelyEducationalModeDateRestriction(effectiveDate, outcome?.error)) {
+    const displayDate = toDisplayDate(effectiveDate);
     return {
       ...outcome,
       error:
@@ -1196,198 +1211,13 @@ export function baseBankTransactionCandidates(vouchers, transaction, bankLedgerN
   });
 }
 
-function toSignedMoney(value, label, options = {}) {
-  const parsed = Number(String(value ?? "").replace(/,/g, ""));
-  if (!Number.isFinite(parsed) || (!options.allowZero && parsed === 0)) {
-    throw new Error(`Purchase voucher command requires ${label}.`);
-  }
-  if (!options.allowNegative && parsed < 0) {
-    throw new Error(`Purchase voucher ${label} cannot be negative.`);
-  }
-  return parsed;
-}
-
-function buildPurchaseInventoryEntryXml(item) {
-  const stockItemName = String(item?.stockItemName || "").trim();
-  const purchaseLedgerName = String(item?.purchaseLedgerName || "").trim();
-  const description = String(item?.description || "").trim();
-  const hsn = String(item?.hsn || "").replace(/\D/g, "").slice(0, 8);
-  const unit = String(item?.unit || "").trim();
-  const quantity = toSignedMoney(item?.quantity, "a positive item quantity");
-  const rate = toSignedMoney(item?.rate, "a positive item rate");
-  const amount = toSignedMoney(item?.taxableAmount, "a positive item taxable amount");
-
-  if (!stockItemName || !purchaseLedgerName || !unit || !hsn) {
-    throw new Error("Purchase voucher items require stock item, purchase ledger, unit, and full HSN values.");
-  }
-
-  // Keep the approved decimal representation. Converting back through Number
-  // and toFixed(2) silently changed valid Tally rates such as 23100.1250.
-  const quantityText = String(item?.quantity ?? "").replace(/,/g, "").trim();
-  const rateText = String(item?.rate ?? "").replace(/,/g, "").trim();
-  const formattedQuantity = `${quantityText} ${unit}`;
-  const formattedRate = `${rateText}/${unit}`;
-  const formattedAmount = amount.toFixed(2);
-  // A godown is optional in Kalika. Never invent Tally's conventional
-  // "Main Location" name: companies may rename or remove it, and an implicit
-  // allocation would then make an otherwise valid voucher fail at import.
-  const godownName = String(item?.godownName || "").trim();
-  const batchName = String(item?.batchName || "").trim();
-  // Emit a batch allocation only when the reviewer selected a real godown.
-  // When present, Tally still needs its implicit "Primary Batch" bucket for
-  // stock items that do not use an explicitly named batch.
-  const batchAllocation = godownName
-    ? [
-        "<BATCHALLOCATIONS.LIST>",
-        `<GODOWNNAME>${escapeXml(godownName)}</GODOWNNAME>`,
-        `<BATCHNAME>${escapeXml(batchName || "Primary Batch")}</BATCHNAME>`,
-        `<DESTINATIONGODOWNNAME>${escapeXml(godownName)}</DESTINATIONGODOWNNAME>`,
-        `<AMOUNT>-${formattedAmount}</AMOUNT>`,
-        `<ACTUALQTY>${escapeXml(formattedQuantity)}</ACTUALQTY>`,
-        `<BILLEDQTY>${escapeXml(formattedQuantity)}</BILLEDQTY>`,
-        "</BATCHALLOCATIONS.LIST>",
-      ].join("")
-    : "";
-
-  return [
-    "<ALLINVENTORYENTRIES.LIST>",
-    `<STOCKITEMNAME>${escapeXml(stockItemName)}</STOCKITEMNAME>`,
-    description ? `<DESCRIPTION>${escapeXml(description)}</DESCRIPTION>` : "",
-    "<GSTHSNINFERAPPLICABILITY>Specify Details Here</GSTHSNINFERAPPLICABILITY>",
-    `<GSTHSNNAME>${escapeXml(hsn)}</GSTHSNNAME>`,
-    description ? `<GSTHSNDESCRIPTION>${escapeXml(description)}</GSTHSNDESCRIPTION>` : "",
-    "<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>",
-    `<RATE>${formattedRate}</RATE>`,
-    `<AMOUNT>-${formattedAmount}</AMOUNT>`,
-    `<ACTUALQTY>${escapeXml(formattedQuantity)}</ACTUALQTY>`,
-    `<BILLEDQTY>${escapeXml(formattedQuantity)}</BILLEDQTY>`,
-    batchAllocation,
-    "<ACCOUNTINGALLOCATIONS.LIST>",
-    `<LEDGERNAME>${escapeXml(purchaseLedgerName)}</LEDGERNAME>`,
-    "<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>",
-    `<AMOUNT>-${formattedAmount}</AMOUNT>`,
-    "</ACCOUNTINGALLOCATIONS.LIST>",
-    "</ALLINVENTORYENTRIES.LIST>",
-  ].join("");
-}
-
-function buildPurchaseDocumentUdfXml(payload) {
-  const documentValues = [
-    [PURCHASE_DOCUMENT_UDFS.path, payload?.sourceDocumentPath],
-    [PURCHASE_DOCUMENT_UDFS.name, payload?.sourceDocumentName],
-    [PURCHASE_DOCUMENT_UDFS.sha256, payload?.sourceDocumentSha256],
-    [PURCHASE_DOCUMENT_UDFS.id, payload?.sourceDocumentId],
-  ];
-
-  const hasDocument = documentValues.some(([, value]) => String(value || "").trim());
-  if (hasDocument && documentValues.some(([, value]) => !String(value || "").trim())) {
-    throw new Error("Purchase source document metadata is incomplete.");
-  }
-  const values = [
-    ...(hasDocument ? documentValues : []),
-    ...(String(payload?.vehicleNumber || "").trim()
-      ? [[PURCHASE_DOCUMENT_UDFS.vehicle, payload.vehicleNumber]]
-      : []),
-  ];
-  if (values.length === 0) return "";
-
-  return values.map(([definition, value]) => {
-    const tag = definition.name.toUpperCase();
-    return [
-      `<UDF:${tag}.LIST DESC="'${definition.name}'" ISLIST="YES" TYPE="String" INDEX="${definition.index}">`,
-      `<UDF:${tag} DESC="'${definition.name}'">${escapeXml(String(value).trim())}</UDF:${tag}>`,
-      `</UDF:${tag}.LIST>`,
-    ].join("");
-  }).join("") + buildAttachDocumentsAddOnXml(payload);
-}
-
-// The client's "Attach Documents" add-on (as exported from their Tally):
-// UdfForSaveDocAttachSave (2200, Logical) is the "Attach Documents ? Yes"
-// switch, and DocAttachDetail (21000) holds the file path, file name and
-// folder. Written only when the PDF was saved to the configured shared folder,
-// so their own add-on shows and opens it.
-const ATTACH_DOCUMENTS_ADDON = {
-  detail: { name: "DocAttachDetail", index: 21000 },
-  filePath: { name: "UDFForLinkDocumentFile", index: 2697 },
-  fileName: { name: "DocAttachName", index: 21001 },
-  folder: { name: "UDFVCHTypeLocation", index: 26552 },
-  folderSetPath: { name: "UDFVCHLoctionSetPath", index: 26554 },
-  attach: { name: "UdfForSaveDocAttachSave", index: 2200 },
-};
-
-function buildAttachDocumentsAddOnXml(payload) {
-  const filePath = String(payload?.sourceDocumentPath || "").trim();
-  if (!filePath || !String(payload?.sourceDocumentFolder || "").trim()) return "";
-  const fileName = String(payload?.sourceDocumentName || path.win32.basename(filePath)).trim();
-  const folder = `${path.win32.dirname(filePath).replace(/\\+$/, "")}\\`;
-  const udf = (definition, type, value) => {
-    const tag = definition.name.toUpperCase();
-    return `<UDF:${tag}.LIST DESC="\`${definition.name}\`" ISLIST="YES" TYPE="${type}" INDEX="${definition.index}">` +
-      `<UDF:${tag} DESC="\`${definition.name}\`">${escapeXml(value)}</UDF:${tag}></UDF:${tag}.LIST>`;
-  };
-  const detailTag = ATTACH_DOCUMENTS_ADDON.detail.name.toUpperCase();
-  return `<UDF:${detailTag}.LIST DESC="\`${ATTACH_DOCUMENTS_ADDON.detail.name}\`" INDEX="${ATTACH_DOCUMENTS_ADDON.detail.index}">` +
-    udf(ATTACH_DOCUMENTS_ADDON.filePath, "String", filePath) +
-    udf(ATTACH_DOCUMENTS_ADDON.fileName, "String", fileName) +
-    udf(ATTACH_DOCUMENTS_ADDON.folder, "String", folder) +
-    udf(ATTACH_DOCUMENTS_ADDON.folderSetPath, "String", folder) +
-    `</UDF:${detailTag}.LIST>` +
-    udf(ATTACH_DOCUMENTS_ADDON.attach, "Logical", "Yes");
-}
-
-// The supplier's e-way bill, recorded on the purchase as reference exactly as
-// the client books it (their exported voucher): details filled in, but Tally's
-// e-way bill applicability left at No, since the supplier generated it.
-// Older queued commands use the company address. New commands carry the reviewed ship-to address.
-function buildPurchaseEwayBillXml(ewayBill) {
-  const number = String(ewayBill?.number || "").replace(/\D/g, "");
-  const date = /^\d{4}-\d{2}-\d{2}/.test(String(ewayBill?.date || "")) ? toIsoLikeDate(ewayBill.date) : "";
-  if (!/^\d{12}$/.test(number) || !date) return "";
-  const value = (input) => escapeXml(String(input ?? "").trim());
-  const consignee = ewayBill.toAddress === undefined ? (ewayBill.consignee || {}) : {};
-  const toAddress = ewayBill.toAddress ?? consignee.address ?? "";
-  const toPlace = ewayBill.toPlace || consignee.place || "";
-  const toPincode = ewayBill.toPincode || consignee.pincode || "";
-  const toState = ewayBill.toState || consignee.state || "";
-  const distance = /^\d{1,4}$/.test(String(ewayBill.distanceKm || "")) ? ` ${ewayBill.distanceKm}` : "";
-  return [
-    ...Object.entries({
-      PARTYMAILINGNAME: ewayBill.fromName, PARTYGSTIN: ewayBill.fromGstin, STATENAME: ewayBill.fromRegisteredState,
-      CONSIGNEEMAILINGNAME: ewayBill.toName, CONSIGNEEGSTIN: ewayBill.toGstin, CONSIGNEESTATENAME: ewayBill.toRegisteredState,
-    }).filter(([, field]) => field).map(([tag, field]) => `<${tag}>${value(field)}</${tag}>`),
-    "<ISEWAYBILLAPPLICABLE>No</ISEWAYBILLAPPLICABLE>",
-    "<OVRDNEWAYBILLAPPLICABILITY>No</OVRDNEWAYBILLAPPLICABILITY>",
-    "<EWAYBILLDETAILS.LIST>",
-    ewayBill.fromAddress ? `<CONSIGNORADDRESS.LIST TYPE="String"><CONSIGNORADDRESS>${value(ewayBill.fromAddress)}</CONSIGNORADDRESS></CONSIGNORADDRESS.LIST>` : "",
-    toAddress ? `<CONSIGNEEADDRESS.LIST TYPE="String"><CONSIGNEEADDRESS>${value(toAddress)}</CONSIGNEEADDRESS></CONSIGNEEADDRESS.LIST>` : "",
-    `<BILLDATE>${date}</BILLDATE>`,
-    "<DOCUMENTTYPE>Tax Invoice</DOCUMENTTYPE>",
-    toPincode ? `<CONSIGNEEPINCODE>${value(toPincode)}</CONSIGNEEPINCODE>` : "",
-    `<BILLNUMBER>${number}</BILLNUMBER>`,
-    ewayBill.subType !== "" ? `<SUBTYPE>${value(ewayBill.subType ?? "Supply")}</SUBTYPE>` : "",
-    ewayBill.fromPlace ? `<CONSIGNORPLACE>${value(ewayBill.fromPlace)}</CONSIGNORPLACE>` : "",
-    ewayBill.fromPincode ? `<CONSIGNORPINCODE>${value(ewayBill.fromPincode)}</CONSIGNORPINCODE>` : "",
-    toPlace ? `<CONSIGNEEPLACE>${value(toPlace)}</CONSIGNEEPLACE>` : "",
-    ewayBill.fromState ? `<SHIPPEDFROMSTATE>${value(ewayBill.fromState)}</SHIPPEDFROMSTATE>` : "",
-    toState ? `<SHIPPEDTOSTATE>${value(toState)}</SHIPPEDTOSTATE>` : "",
-    "<TRANSPORTDETAILS.LIST>",
-    ewayBill.transportMode ? `<TRANSPORTMODE>${value(ewayBill.transportMode)}</TRANSPORTMODE>` : "",
-    ewayBill.transporterName ? `<TRANSPORTERNAME>${value(ewayBill.transporterName)}</TRANSPORTERNAME>` : "",
-    ewayBill.transporterId ? `<TRANSPORTERID>${value(ewayBill.transporterId)}</TRANSPORTERID>` : "",
-    ewayBill.transportDocumentDate ? `<BILLOFLADINGDATE>${value(toIsoLikeDate(ewayBill.transportDocumentDate))}</BILLOFLADINGDATE>` : "",
-    ewayBill.transportDocumentNumber ? `<BILLOFLADINGNO>${value(ewayBill.transportDocumentNumber)}</BILLOFLADINGNO>` : "",
-    ewayBill.vehicleNumber ? `<VEHICLENUMBER>${value(ewayBill.vehicleNumber)}</VEHICLENUMBER>` : "",
-    distance ? `<DISTANCE>${distance}</DISTANCE>` : "",
-    "</TRANSPORTDETAILS.LIST>",
-    "</EWAYBILLDETAILS.LIST>",
-  ].join("");
-}
-
 // The company's own mailing address from Tally, for the e-way bill consignee.
+const COMPANY_ADDRESS_CACHE_TTL_MS = 10 * 60_000;
 const companyAddressCache = new Map();
 async function readCompanyAddress(tallyUrl, companyName) {
   const key = String(companyName || "").trim().toLowerCase();
-  if (companyAddressCache.has(key)) return companyAddressCache.get(key);
+  const cached = companyAddressCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
   const xml = await exportTallyCollection(tallyUrl, {
     collectionName: "Kalika Company Address",
     tallyType: "Company",
@@ -1398,7 +1228,6 @@ async function readCompanyAddress(tallyUrl, companyName) {
   const block = extractBlocks(xml, "COMPANY").find((candidate) =>
     String(getTagText(candidate, "NAME") || getAttribute(candidate, "NAME") || "").trim().toLowerCase() === key
   );
-  // Exact <ADDRESS> lines only (not the enclosing <ADDRESS.LIST>).
   const address = block
     ? [...block.matchAll(/<ADDRESS(?:\s[^>]*)?>([\s\S]*?)<\/ADDRESS>/gi)]
         .map((match) => cleanXmlText(match[1]).trim()).filter(Boolean).join(", ")
@@ -1408,199 +1237,25 @@ async function readCompanyAddress(tallyUrl, companyName) {
     pincode: getTagText(block, "PINCODE") || "",
     state: getTagText(block, "STATENAME") || "",
   } : null;
-  companyAddressCache.set(key, result);
+  if (result) companyAddressCache.set(key, { value: result, expiresAt: Date.now() + COMPANY_ADDRESS_CACHE_TTL_MS });
   return result;
 }
 
 function buildPurchaseVoucherXml(payload, fallbackCompanyName) {
-  const companyName = String(payload?.companyName || fallbackCompanyName || "").trim();
-  const voucherDate = toIsoLikeDate(payload?.voucherDate || payload?.supplierInvoiceDate);
-  const supplierInvoiceDate = toIsoLikeDate(payload?.supplierInvoiceDate);
-  const supplierInvoiceNumber = String(payload?.supplierInvoiceNumber || "").trim();
-  // Tally owns numbering for the standard automatically-numbered Purchase
-  // voucher type. Only emit VOUCHERNUMBER when a caller deliberately opts into
-  // a manual/custom-number voucher type; never fall back to the supplier bill
-  // number, which belongs in REFERENCE and BILLALLOCATIONS.
-  const requestedVoucherNumber = payload?.useCustomVoucherNumber === true
-    ? String(payload?.voucherNumber || "").trim()
-    : "";
-  const supplierLedgerName = String(payload?.supplierLedgerName || "").trim();
-  const baseNarration = String(payload?.narration || "").trim();
-  const vehicleNumber = String(payload?.vehicleNumber || "").trim();
-  const narrationHasVehicle = vehicleNumber &&
-    baseNarration.replace(/[^a-z0-9]/gi, "").toLowerCase().includes(
-      vehicleNumber.replace(/[^a-z0-9]/gi, "").toLowerCase()
-    );
-  const narration = [
-    baseNarration,
-    vehicleNumber && !narrationHasVehicle ? `Vehicle: ${vehicleNumber}` : "",
-    payload?.sourceReferenceFallback && payload?.sourceDocumentReference
-      ? `Source: ${String(payload.sourceDocumentReference).trim()}`
-      : "",
-  ].filter(Boolean).join(" | ");
-  const items = Array.isArray(payload?.items) ? payload.items : [];
-  const charges = Array.isArray(payload?.charges) ? payload.charges : [];
-  const withholdings = Array.isArray(payload?.withholdings) ? payload.withholdings : [];
-  const ledgers = payload?.ledgers && typeof payload.ledgers === "object" ? payload.ledgers : {};
-  const finalPayable = toSignedMoney(payload?.finalPayableAmount, "a positive final payable amount");
-
-  if (!companyName || !supplierInvoiceNumber || !supplierLedgerName || items.length === 0) {
-    throw new Error("Purchase voucher command requires company, supplier invoice, supplier ledger, and item lines.");
-  }
-
-  const inventoryEntries = items.map(buildPurchaseInventoryEntryXml);
-  const ledgerEntries = [];
-  const debitCharges = charges.length > 0
-    ? charges
-    : ["cgst", "sgst", "igst", "tcs"].map((key) => ledgers[key]).filter(Boolean);
-  const deductionEntries = withholdings.length > 0
-    ? withholdings
-    : ledgers.tds ? [ledgers.tds] : [];
-  if (Number(payload?.canonicalVersion || 0) >= 2) {
-    const itemTotal = items.reduce((sum, item) => sum + toSignedMoney(item?.taxableAmount, "a positive item taxable amount"), 0);
-    const chargeTotal = debitCharges.reduce((sum, entry) => sum + Math.abs(toSignedMoney(entry?.amount, "purchase charge amount", { allowZero: true, allowNegative: true })), 0);
-    const deductionTotal = deductionEntries.reduce((sum, entry) => sum + Math.abs(toSignedMoney(entry?.amount, "withholding amount", { allowZero: true, allowNegative: true })), 0);
-    const roundAmount = ledgers.roundOff
-      ? toSignedMoney(ledgers.roundOff.amount, "round-off amount", { allowZero: true, allowNegative: true })
-      : 0;
-    const balancedPayable = itemTotal + chargeTotal - deductionTotal + roundAmount;
-    if (Math.abs(balancedPayable - finalPayable) > 0.009) {
-      throw new Error(`Approved Purchase voucher is not balanced. Allocations total ${balancedPayable.toFixed(2)}, but supplier payable is ${finalPayable.toFixed(2)}.`);
-    }
-  }
-  const supplierIdentity = normalizeLooseName(supplierLedgerName);
-  const conflictingSupplierRoles = [
-    ...items.map((item) => ({ role: "purchase ledger", name: item?.purchaseLedgerName })),
-    ...debitCharges.map((entry) => ({ role: "charge or tax ledger", name: entry?.name })),
-    ...deductionEntries.map((entry) => ({ role: "withholding ledger", name: entry?.name })),
-    ...(ledgers.roundOff ? [{ role: "round-off ledger", name: ledgers.roundOff.name }] : []),
-  ].filter(
-    (entry) => entry.name && normalizeLooseName(entry.name) === supplierIdentity
-  );
-  if (conflictingSupplierRoles.length > 0) {
-    const roles = Array.from(new Set(conflictingSupplierRoles.map((entry) => entry.role)));
-    throw new Error(
-      `${supplierLedgerName} is selected as both the supplier and ${roles.join(" / ")}. ` +
-      "Choose a separate Purchase, tax, deduction, or round-off ledger before posting."
-    );
-  }
-
-  for (const ledger of debitCharges) {
-    if (!ledger) continue;
-    const name = String(ledger.name || "").trim();
-    const amount = toSignedMoney(ledger.amount, "purchase charge amount", { allowZero: true });
-    if (!name || amount === 0) continue;
-    ledgerEntries.push(buildLedgerEntryXml({
-      ledgerName: name,
-      amount: Math.abs(amount).toFixed(2),
-      isDebit: amount > 0,
-      listTag: "LEDGERENTRIES.LIST",
-    }));
-  }
-
-  for (const deduction of deductionEntries) {
-    const name = String(deduction?.name || "").trim();
-    const amount = toSignedMoney(deduction?.amount, "withholding amount", { allowZero: true });
-    if (name && amount > 0) {
-      ledgerEntries.push(buildLedgerEntryXml({
-        ledgerName: name,
-        amount: amount.toFixed(2),
-        isDebit: false,
-        // Item side on the invoice, so Tally subtracts it from the bill total.
-        deemedPositive: true,
-        invoiceRate: deduction?.rate,
-        listTag: "LEDGERENTRIES.LIST",
-      }));
-    }
-  }
-
-  // Match the review preview: item lines, GST/charges, deductions and
-  // round-off. The supplier party entry is emitted separately and first.
-  const roundOff = ledgers.roundOff;
-  if (roundOff) {
-    const name = String(roundOff.name || "").trim();
-    const amount = toSignedMoney(roundOff.amount, "round-off amount", {
-      allowZero: true,
-      allowNegative: true,
-    });
-    if (name && amount !== 0) {
-      ledgerEntries.push(buildLedgerEntryXml({
-        ledgerName: name,
-        amount: Math.abs(amount).toFixed(2),
-        isDebit: amount > 0,
-        // A negative round-off reduces the bill: keep it on the item side too.
-        deemedPositive: true,
-        listTag: "LEDGERENTRIES.LIST",
-      }));
-    }
-  }
-
-  const supplierLedgerEntry = buildLedgerEntryXml({
-    ledgerName: supplierLedgerName,
-    amount: finalPayable.toFixed(2),
-    isDebit: false,
-    isPartyLedger: true,
-    listTag: "LEDGERENTRIES.LIST",
-    billAllocations: buildBillAllocationsXml({
-      allocations: [{
-        referenceType: "New Ref",
-        referenceName: supplierInvoiceNumber,
-        // Tally tracks a New Ref from the voucher date. The supplier's own
-        // invoice date remains independently preserved in REFERENCE DATE.
-        billDate: voucherDate,
-        amount: finalPayable,
-      }],
-      isDebit: false,
-    }),
-  });
-
-  const message = [
-    '<TALLYMESSAGE xmlns:UDF="TallyUDF">',
-    '<VOUCHER VCHTYPE="Purchase" ACTION="Create" OBJVIEW="Invoice Voucher View">',
-    `<DATE>${voucherDate}</DATE>`,
-    `<EFFECTIVEDATE>${voucherDate}</EFFECTIVEDATE>`,
-    "<VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>",
-    requestedVoucherNumber
-      ? `<VOUCHERNUMBER>${escapeXml(requestedVoucherNumber)}</VOUCHERNUMBER>`
-      : "",
-    `<REFERENCE>${escapeXml(supplierInvoiceNumber)}</REFERENCE>`,
-    `<REFERENCEDATE>${supplierInvoiceDate}</REFERENCEDATE>`,
-    `<PARTYLEDGERNAME>${escapeXml(supplierLedgerName)}</PARTYLEDGERNAME>`,
-    `<BASICBASEPARTYNAME>${escapeXml(supplierLedgerName)}</BASICBASEPARTYNAME>`,
-    "<PERSISTEDVIEW>Invoice Voucher View</PERSISTEDVIEW>",
-    "<VCHENTRYMODE>Item Invoice</VCHENTRYMODE>",
-    "<ISINVOICE>Yes</ISINVOICE>",
-    "<ISOPTIONAL>No</ISOPTIONAL>",
-    "<DIFFACTUALQTY>No</DIFFACTUALQTY>",
-    `<NARRATION>${escapeXml(narration)}</NARRATION>`,
-    buildPurchaseEwayBillXml(payload?.ewayBill),
-    // Tally's canonical Invoice Voucher XML puts the party allocation before
-    // inventory and charge rows. PARTYLEDGERNAME alone is not enough because
-    // bill allocations belong to this entry. Keeping it first lets Tally bind
-    // it to the Party A/c header instead of rendering it as an extra line at
-    // the bottom of the Item Invoice form.
-    supplierLedgerEntry,
-    ...inventoryEntries,
-    ...ledgerEntries,
-    buildPurchaseDocumentUdfXml(payload),
-    "</VOUCHER>",
-    "</TALLYMESSAGE>",
-  ].join("");
-
-  return wrapVoucherMessagesXml({
-    companyName,
-    voucherDate,
-    messages: [message],
-    legacyEnvelope: true,
+  return buildPurchaseVoucherXmlModule(payload, fallbackCompanyName, {
+    escapeXml,
+    toIsoLikeDate,
+    buildLedgerEntryXml,
+    buildBillAllocationsXml,
+    wrapVoucherMessagesXml,
   });
 }
 
 function removeTags(xml, tagNames) {
-  return tagNames.reduce(
-    (nextXml, tagName) =>
-      nextXml.replace(new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "gi"), ""),
-    xml
-  );
+  return tagNames.reduce((nextXml, tagName) => {
+    const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return nextXml.replace(new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`, "gi"), "");
+  }, xml);
 }
 
 function setAllPartyLedgerFlagsNo(xml) {
@@ -1866,7 +1521,8 @@ function isLikelyTallyCompanyName(value) {
 }
 
 function parseTallyImportResult(text, httpStatus) {
-  const lineError = getTagText(text, "LINEERROR");
+  const lineErrors = getTagTexts(text, "LINEERROR");
+  const lineError = lineErrors.length > 0 ? lineErrors.join(" | ") : null;
   const statusText = getTagText(text, "STATUS");
   const dataText = getTagText(text, "DATA");
   const errorsText = text.match(/<ERRORS[^>]*>([^<]+)<\/ERRORS>/i)?.[1]?.trim() ?? null;
@@ -1890,6 +1546,9 @@ function parseTallyImportResult(text, httpStatus) {
     (statusText === "0" && dataText ? dataText.replace(/\s+/g, " ").trim() : null) ||
     (Number(exceptions ?? 0) > 0
       ? `Tally reported ${exceptions} import exception${exceptions === 1 ? "" : "s"}.`
+      : null) ||
+    (Number(errors ?? 0) > 0
+      ? `Tally reported ${errors} import error${errors === 1 ? "" : "s"}.`
       : null);
 
   return {
@@ -1930,1053 +1589,70 @@ function requireCreatedVoucher(outcome) {
   };
 }
 
-function purchaseVoucherReadbackComparison(voucher, payload, options = {}) {
-  const differences = [];
-  const expectedItems = Array.isArray(payload?.items) ? payload.items : [];
-  const actualItems = Array.isArray(voucher?.inventoryEntries) ? voucher.inventoryEntries : [];
-  const expectedPayable = Number(payload?.finalPayableAmount);
-  const partyEntries = (voucher?.ledgerEntries || []).filter(
-    (entry) => normalizeLooseName(entry.ledgerName) === normalizeLooseName(payload?.supplierLedgerName)
-  );
-  const partyEntry = partyEntries[0];
-  const expectedAllocations = [
-    ...(Array.isArray(payload?.charges) ? payload.charges : []),
-    ...(Array.isArray(payload?.withholdings) ? payload.withholdings : []),
-    ...(payload?.ledgers?.roundOff ? [{ ...payload.ledgers.roundOff, kind: "round_off" }] : []),
-  ].filter((entry) => entry?.name && Number(entry?.amount) !== 0);
-  const splitQuantity = (value) => {
-    const match = String(value ?? "").trim().match(/^([+-]?[\d,.]+)\s*(.*)$/);
-    return match ? { value: Number(match[1].replace(/,/g, "")), unit: normalizeLooseName(match[2]) } : { value: NaN, unit: "" };
-  };
-  const splitRate = (value) => {
-    const match = String(value ?? "").trim().match(/^([+-]?[\d,.]+)\s*(?:\/\s*(.*))?$/);
-    return match ? { value: Number(match[1].replace(/,/g, "")), unit: normalizeLooseName(match[2]) } : { value: NaN, unit: "" };
-  };
-  const closeMoney = (left, right) => Number.isFinite(left) && Number.isFinite(right) && Math.abs(left - right) <= 0.01;
-
-  // Tally's voucher number is controlled by the Purchase voucher type. In
-  // Automatic mode it can legitimately differ from the requested display
-  // reference. Supplier invoice identity is verified independently through
-  // REFERENCE and bill allocations, so numbering alone is not an accounting
-  // mismatch and must not turn a successfully created voucher into a failure.
-
-  if (expectedItems.length !== actualItems.length) {
-    differences.push(`Expected ${expectedItems.length} item line(s), Tally returned ${actualItems.length}.`);
-  }
-
-  const availableActualItems = actualItems.map((actual, index) => ({ actual, index, used: false }));
-  expectedItems.forEach((expected, index) => {
-    const matched = availableActualItems.find((candidate) =>
-      !candidate.used &&
-      normalizeLooseName(candidate.actual.stockItemName) === normalizeLooseName(expected.stockItemName) &&
-      normalizeLooseName(candidate.actual.purchaseLedgerName) === normalizeLooseName(expected.purchaseLedgerName) &&
-      String(candidate.actual.hsn || "").replace(/\D/g, "") === String(expected.hsn || "").replace(/\D/g, "")
-    ) ?? availableActualItems.find((candidate) => !candidate.used);
-    const actual = matched?.actual;
-    if (!actual) return;
-    matched.used = true;
-    if (normalizeLooseName(actual.stockItemName) !== normalizeLooseName(expected.stockItemName)) {
-      differences.push(`Line ${index + 1} stock item differs.`);
-    }
-    if (String(actual.hsn || "").replace(/\D/g, "") !== String(expected.hsn || "").replace(/\D/g, "")) {
-      differences.push(`Line ${index + 1} HSN differs.`);
-    }
-    const expectedAmount = Number(expected.taxableAmount);
-    if (Number.isFinite(expectedAmount) && Math.abs(Number(actual.amount || 0) - expectedAmount) > 0.01) {
-      differences.push(`Line ${index + 1} taxable amount differs.`);
-    }
-    if (normalizeLooseName(actual.purchaseLedgerName) !== normalizeLooseName(expected.purchaseLedgerName)) {
-      differences.push(`Line ${index + 1} purchase ledger differs.`);
-    }
-    const actualQuantity = splitQuantity(actual.quantity);
-    // Name both values: "differs" alone cannot tell a unit conversion from a wrong entry.
-    const shown = (value) => String(value ?? "").trim() || "nothing";
-    if (!closeMoney(actualQuantity.value, Number(expected.quantity))) differences.push(`Line ${index + 1} quantity differs (Tally: ${shown(actual.quantity)}, approved: ${shown(expected.quantity)} ${shown(expected.unit)}).`);
-    if (actualQuantity.unit && actualQuantity.unit !== normalizeLooseName(expected.unit)) differences.push(`Line ${index + 1} unit differs (Tally: ${shown(actual.quantity)}, approved: ${shown(expected.unit)}).`);
-    const actualRate = splitRate(actual.rate);
-    if (!closeMoney(actualRate.value, Number(expected.rate))) differences.push(`Line ${index + 1} rate differs (Tally: ${shown(actual.rate)}, approved: ${shown(expected.rate)}/${shown(expected.unit)}).`);
-    if (actualRate.unit && actualRate.unit !== normalizeLooseName(expected.unit)) differences.push(`Line ${index + 1} rate unit differs (Tally: ${shown(actual.rate)}, approved: ${shown(expected.unit)}).`);
-    const expectedGodownName = String(expected.godownName || "").trim();
-    const expectedBatchName = String(expected.batchName || "").trim();
-    if (expectedGodownName && normalizeLooseName(actual.godownName) !== normalizeLooseName(expectedGodownName)) {
-      differences.push(`Line ${index + 1} godown differs.`);
-    }
-    if (expectedBatchName && normalizeLooseName(actual.batchName) !== normalizeLooseName(expectedBatchName)) {
-      differences.push(`Line ${index + 1} batch differs.`);
-    }
-    if (Number(actual.signedAmount) >= 0) differences.push(`Line ${index + 1} accounting direction differs.`);
-  });
-
-  if (!partyEntry) {
-    differences.push("Supplier ledger allocation was not returned by Tally.");
-  } else if (partyEntries.length !== 1) {
-    differences.push(
-      `Expected one supplier ledger allocation, Tally returned ${partyEntries.length}.`
-    );
-  } else if (Number.isFinite(expectedPayable) && Math.abs(Math.abs(Number(partyEntry.amount || 0)) - expectedPayable) > 0.01) {
-    differences.push("Final supplier payable differs.");
-  }
-
-  const withholdingEntries = new Set(Array.isArray(payload?.withholdings) ? payload.withholdings : []);
-  // Tally keeps one accounting row per purchase ledger: two items on the same
-  // ledger come back as a single combined amount. Compare the ledger total;
-  // each item line was already checked individually above.
-  const purchaseLedgerTotals = new Map();
-  for (const item of expectedItems) {
-    const name = String(item?.purchaseLedgerName || "").trim();
-    if (!name) continue;
-    const key = normalizeLooseName(name);
-    const current = purchaseLedgerTotals.get(key) || { name, amount: 0 };
-    current.amount += Math.abs(Number(item?.taxableAmount) || 0);
-    purchaseLedgerTotals.set(key, current);
-  }
-  const expectedSignedLedgerRows = [
-    { name: payload?.supplierLedgerName, signedAmount: Number(payload?.finalPayableAmount), role: "supplier" },
-    ...Array.from(purchaseLedgerTotals.values()).map((entry) => ({
-      name: entry.name,
-      signedAmount: -Math.round(entry.amount * 100) / 100,
-      role: "purchase ledger",
-      combinable: true,
-    })),
-    ...expectedAllocations.map((entry) => ({
-      name: entry.name,
-      signedAmount: entry.kind === "round_off"
-        ? (Number(entry.amount) > 0 ? -Math.abs(Number(entry.amount)) : Math.abs(Number(entry.amount)))
-        : withholdingEntries.has(entry) ? Math.abs(Number(entry.amount)) : -Math.abs(Number(entry.amount)),
-      role: entry.kind || "allocation",
-    })),
-  ].filter((entry) => entry.name && Number.isFinite(entry.signedAmount));
-  const actualLedgerRows = (voucher?.ledgerEntries || []).map((entry, index) => ({ ...entry, index, used: false }));
-  for (const expected of expectedSignedLedgerRows) {
-    const actual = actualLedgerRows.find((entry) =>
-      !entry.used && normalizeLooseName(entry.ledgerName) === normalizeLooseName(expected.name) && closeMoney(Number(entry.amount), expected.signedAmount)
-    );
-    if (actual) {
-      actual.used = true;
-      continue;
-    }
-    // A purchase ledger may also come back split per item: accept rows on the
-    // same ledger and side whose sum is the expected total.
-    const sameLedgerRows = expected.combinable
-      ? actualLedgerRows.filter((entry) =>
-          !entry.used && normalizeLooseName(entry.ledgerName) === normalizeLooseName(expected.name) &&
-          Math.sign(Number(entry.amount)) === Math.sign(expected.signedAmount))
-      : [];
-    const splitTotal = sameLedgerRows.reduce((total, entry) => total + Number(entry.amount), 0);
-    if (sameLedgerRows.length > 1 && closeMoney(splitTotal, expected.signedAmount)) {
-      sameLedgerRows.forEach((entry) => { entry.used = true; });
-    } else {
-      differences.push(`${expected.name} ${expected.role} amount or accounting direction differs.`);
-    }
-  }
-
-  for (const unexpected of actualLedgerRows.filter((entry) => !entry.used)) {
-    differences.push(`Unexpected ledger allocation returned by Tally: ${unexpected.ledgerName}.`);
-  }
-
-  if (
-    !options.ignoreVoucherDate &&
-    normalizeTallyDate(voucher?.date) !== normalizeTallyDate(payload?.voucherDate)
-  ) {
-    differences.push("Tally voucher date differs.");
-  }
-  if (
-    normalizeTallyDate(voucher?.referenceDate) !==
-    normalizeTallyDate(payload?.supplierInvoiceDate)
-  ) {
-    differences.push("Supplier invoice date differs.");
-  }
-  if (normalizeLooseName(voucher?.reference) !== normalizeLooseName(payload?.supplierInvoiceNumber)) {
-    differences.push("Supplier invoice reference differs.");
-  }
-  const supplierBillAllocation = (voucher?.billAllocations || []).find(
-    (allocation) =>
-      normalizeLooseName(allocation.referenceName) ===
-      normalizeLooseName(payload?.supplierInvoiceNumber)
-  );
-  if (!supplierBillAllocation) {
-    differences.push("Supplier invoice bill reference was not returned by Tally.");
-  } else {
-    if (normalizeLooseName(supplierBillAllocation.billType) !== normalizeLooseName("New Ref")) {
-      differences.push("Supplier invoice bill reference type differs from New Ref.");
-    }
-    if (
-      !options.ignoreBillDate &&
-      supplierBillAllocation.billDate &&
-      normalizeTallyDate(supplierBillAllocation.billDate) !==
-      normalizeTallyDate(payload?.voucherDate)
-    ) {
-      differences.push("Supplier outstanding bill date differs from the Tally voucher date.");
-    }
-    if (
-      Number.isFinite(expectedPayable) &&
-      Math.abs(Number(supplierBillAllocation.amount || 0) - expectedPayable) > 0.01
-    ) {
-      differences.push("Supplier outstanding bill amount differs.");
-    }
-  }
-  if (payload?.ewayBill?.number) {
-    const expected = payload.ewayBill;
-    const bill = voucher?.ewayBills?.find(entry => String(entry.number).replace(/\s/g, "") === expected.number);
-    if (!bill) {
-      differences.push("Supplier e-way bill number was not returned by Tally.");
-    } else {
-      if (normalizeTallyDate(bill.date) !== normalizeTallyDate(expected.date)) differences.push("Supplier e-way bill date differs.");
-      for (const [key, label] of [["vehicleNumber", "vehicle"], ["transporterName", "transporter"], ["transportDocumentNumber", "transport document number"]]) {
-        if (expected[key] && !bill.transport?.some(row => isSameTallyText(row[key], expected[key]))) {
-          differences.push(`Supplier e-way bill ${label} differs.`);
-        }
-      }
-    }
-  }
-  if (payload?.sourceDocumentPath && !options.ignoreSourceDocumentIdentity) {
-    const expectedDocument = {
-      path: String(payload.sourceDocumentPath).trim(),
-      name: String(payload.sourceDocumentName || "").trim(),
-      sha256: String(payload.sourceDocumentSha256 || "").trim().toUpperCase(),
-      id: String(payload.sourceDocumentId || "").trim(),
-    };
-    const actualDocument = {
-      path: String(voucher?.sourceDocumentPath || "").trim(),
-      name: String(voucher?.sourceDocumentName || "").trim(),
-      sha256: String(voucher?.sourceDocumentSha256 || "").trim().toUpperCase(),
-      id: String(voucher?.sourceDocumentId || "").trim(),
-    };
-    const addOnPath = String(voucher?.linkDocumentPath || "").trim();
-    const sharedFolderConfigured = Boolean(String(payload?.sourceDocumentFolder || "").trim());
-    const kalikaFieldsAbsent = !actualDocument.path && !actualDocument.name && !actualDocument.sha256 && !actualDocument.id;
-    if (kalikaFieldsAbsent && !addOnPath && !sharedFolderConfigured) {
-      // Purchases do not require the Kalika TDL. Without it and without a
-      // shared folder (Attach Documents add-on), Tally has no field that can
-      // hold the PDF details, so there is nothing to verify.
-    } else if (!actualDocument.path && addOnPath) {
-      // Kalika's own fields are readable only with the Kalika TDL. When the
-      // client's Attach Documents add-on holds the path instead, that path is
-      // the attachment users open, so it is what must match.
-      if (addOnPath.toLowerCase() !== expectedDocument.path.toLowerCase()) {
-        differences.push("Original invoice PDF path was not attached to the Tally voucher.");
-      }
-    } else {
-      if (!actualDocument.path || actualDocument.path.toLowerCase() !== expectedDocument.path.toLowerCase()) {
-        differences.push("Original invoice PDF path was not attached to the Tally voucher.");
-      }
-      if (!actualDocument.name || actualDocument.name !== expectedDocument.name) {
-        differences.push("Original invoice PDF name differs.");
-      }
-      if (!actualDocument.sha256 || actualDocument.sha256 !== expectedDocument.sha256) {
-        differences.push("Original invoice PDF checksum differs.");
-      }
-      if (!actualDocument.id || actualDocument.id !== expectedDocument.id) {
-        differences.push("Original invoice document identity differs.");
-      }
-    }
-  }
-  const vehicleInNarration = payload?.vehicleNumber &&
-    String(voucher?.narration || "").replace(/[^a-z0-9]/gi, "").toLowerCase().includes(
-      String(payload.vehicleNumber).replace(/[^a-z0-9]/gi, "").toLowerCase()
-    );
-  if (
-    payload?.vehicleNumber &&
-    !vehicleInNarration &&
-    normalizeLooseName(voucher?.vehicleNumber) !== normalizeLooseName(payload.vehicleNumber)
-  ) {
-    differences.push("Vehicle number was not preserved on the Tally voucher.");
-  }
-
-  return differences;
-}
-
-function existingPurchaseVoucherAttachmentDifferences(voucher, payload) {
-  return purchaseVoucherReadbackComparison(voucher, payload, {
-    ignoreVoucherDate: true,
-    ignoreBillDate: true,
-  });
-}
-
-function purchaseVoucherFinancialYearRange(value) {
-  const normalized = normalizeTallyDate(value);
-  const match = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) return { dateFrom: value, dateTo: value };
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const startYear = month >= 4 ? year : year - 1;
-  return {
-    dateFrom: `${startYear}-04-01`,
-    dateTo: `${startYear + 1}-03-31`,
-  };
-}
-
-function localIsoDate(date = new Date()) {
-  const pad = (value) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
-// The duplicate scan covers the voucher's financial year, but nothing can be dated after
-// today (or after the voucher itself), so months still to come are not scanned. On a large
-// company each month is a multi-second read in Tally.
-export function purchaseDuplicateSearchRange(voucherDate, today = localIsoDate()) {
-  const range = purchaseVoucherFinancialYearRange(voucherDate);
-  const voucherDay = normalizeTallyDate(voucherDate);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(range.dateFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(range.dateTo)) return range;
-  const latest = [today, voucherDay].filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(value)).sort().pop();
-  if (!latest || latest < range.dateFrom || latest >= range.dateTo) return range;
-  return { dateFrom: range.dateFrom, dateTo: latest };
-}
-
-// The connector's one lane to Tally. A long write (a purchase voucher: duplicate check,
-// master check, save, read-back) calls yieldTallyLane() between its steps so a read
-// someone is waiting for on screen gets its turn instead of timing out behind the save.
+// The connector's one lane to Tally. A long write calls yieldTallyLane() between steps
+// so an interactive read someone is waiting for on screen gets its turn.
 let activeTallyLane = null;
 async function yieldTallyLane() {
   try {
     await activeTallyLane?.yieldToInteractive?.();
   } catch (error) {
-    // A failed read belongs to its own caller; the write carries on.
     console.warn(`A waiting Tally read failed during a voucher write: ${error instanceof Error ? error.message : error}`);
   }
 }
 
-// The supplier's own vouchers with this reference, read through Tally's ledger index
-// ("Vouchers : Ledger"). On a company with years of vouchers this answers in a second or
-// two, where a company-wide scan takes about a minute and holds Tally the whole time.
-// Tally may ignore the date range on ledger collections, so dates are filtered here.
-async function findPurchaseVouchersBySupplierLedger(tallyUrl, {
-  companyName, supplierLedgerName, supplierInvoiceNumber, dateFrom, dateTo, exportCollection = exportTallyCollection,
-}) {
-  const filterName = "KalikaPurchaseLedgerReference";
-  const xml = await exportCollection(tallyUrl, {
-    collectionName: "Autodealer Purchase Ledger Identity",
-    tallyType: "Vouchers : Ledger",
-    childOf: tallyFormulaString(supplierLedgerName),
-    fetchFields: "Date,VoucherTypeName,VoucherNumber,Reference,PartyLedgerName,MasterID,GUID,IsCancelled",
-    companyName,
-    dateFrom,
-    dateTo,
-    formulae: [{ name: filterName, formula: buildRequestedLedgerFormula([supplierInvoiceNumber], ["$Reference"]) }],
-    filterNames: [filterName],
-    timeoutMs: CASH_DISCOUNT_READ_MS,
-  });
-  if (!/<\/ENVELOPE\s*>/i.test(String(xml || ""))) {
-    throw new Error("Tally did not return a complete supplier voucher list.");
-  }
-  return parseVoucherCollection(xml).filter((voucher) => {
-    const date = normalizeTallyDate(voucher.date);
-    return /purchase/i.test(String(voucher.voucherType || "")) &&
-      !/^yes$/i.test(String(voucher.isCancelled || "")) &&
-      (!date || (date >= dateFrom && date <= dateTo)) &&
-      normalizeLooseName(voucher.reference) === normalizeLooseName(supplierInvoiceNumber) &&
-      normalizeLooseName(voucher.partyLedgerName) === normalizeLooseName(supplierLedgerName);
-  });
+function purchaseBridgeHelpers() {
+  return {
+    escapeXml,
+    cleanXmlText,
+    toIsoLikeDate,
+    normalizeTallyUrl,
+    normalizeTallyDate,
+    isSameTallyText,
+    tallyFormulaString,
+    buildRequestedLedgerFormula,
+    buildLedgerEntryXml,
+    buildBillAllocationsXml,
+    wrapVoucherMessagesXml,
+    exportTallyCollection,
+    parseVoucherCollection,
+    parseMasterCollection,
+    extractBlocks,
+    getAttribute,
+    getTagText,
+    cashDiscountVoucherDateChunks,
+    yieldTallyLane,
+    readCompanyAddress,
+    invokeTallyXml,
+    requireCreatedVoucher,
+    explainVoucherTallyError,
+    readTimeoutMs: CASH_DISCOUNT_READ_MS,
+    PURCHASE_IMPORT_TIMEOUT_MS,
+    PURCHASE_TIMEOUT_READBACK_RETRY_MS,
+  };
+}
+
+function purchaseVoucherReadbackComparison(voucher, payload, options = {}) {
+  return purchaseVoucherReadbackComparisonModule(voucher, payload, options, { normalizeTallyDate, isSameTallyText });
+}
+
+function existingPurchaseVoucherAttachmentDifferences(voucher, payload) {
+  return existingPurchaseVoucherAttachmentDifferencesModule(voucher, payload, { normalizeTallyDate, isSameTallyText });
+}
+
+function purchaseVoucherFinancialYearRange(value) {
+  return purchaseVoucherFinancialYearRangeModule(value, { normalizeTallyDate });
+}
+
+export function purchaseDuplicateSearchRange(voucherDate, today) {
+  return purchaseDuplicateSearchRangeModule(voucherDate, today, { normalizeTallyDate });
 }
 
 async function verifyPurchaseVoucherInTally(config, payload = {}, options = {}, dependencies = {}) {
-  const companyName = payload?.companyName || config?.companyName || null;
-  const tallyUrl = normalizeTallyUrl(payload?.tallyUrl || config?.tallyUrl);
-  const voucherDate = payload?.voucherDate || payload?.supplierInvoiceDate;
-  const supplierInvoiceNumber = String(payload?.supplierInvoiceNumber || "").trim();
-  const supplierLedgerName = String(payload?.supplierLedgerName || "").trim();
-
-  if (!companyName || !voucherDate || !supplierInvoiceNumber || !supplierLedgerName) {
-    throw new Error("Purchase voucher verification requires company, date, invoice number, and supplier ledger.");
-  }
-
-  const searchRange = options.searchFinancialYear
-    ? purchaseDuplicateSearchRange(voucherDate)
-    : { dateFrom: voucherDate, dateTo: voucherDate };
-  const preferredMasterId = String(options.preferredMasterId || "").trim();
-  const preferredMasterFormula = /^\d+$/.test(preferredMasterId)
-    ? [{ name: "KalikaPurchaseMasterId", formula: `$MasterID = ${preferredMasterId}` }]
-    : [];
-  const identityFormulae = [
-    {
-      name: "KalikaPurchaseInvoiceReference",
-      formula: buildRequestedLedgerFormula([supplierInvoiceNumber], ["$Reference"]),
-    },
-    {
-      name: "KalikaPurchaseSupplier",
-      formula: buildRequestedLedgerFormula([supplierLedgerName], ["$PartyLedgerName"]),
-    },
-  ];
-  const formulae = preferredMasterFormula.length > 0 ? preferredMasterFormula : identityFormulae;
-  const filterNames = formulae.map((entry) => entry.name);
-  const exportCollection = dependencies.exportCollection || exportTallyCollection;
-  const exportCandidates = async (dateFrom, dateTo, detailed) => parseVoucherCollection(
-    await exportCollection(tallyUrl, {
-      collectionName: detailed ? "Autodealer Purchase Voucher Verification" : "Autodealer Purchase Voucher Identity",
-      tallyType: "Voucher",
-      fetchFields: detailed
-        ? "Date,EffectiveDate,ReferenceDate,VoucherTypeName,VoucherNumber,Reference,PartyLedgerName,MasterID,AlterID,GUID,Narration,KalikaSourceDocumentPath,KalikaSourceDocumentName,KalikaSourceDocumentSha256,KalikaSourceDocumentId,KalikaVehicleNumber,UDFForLinkDocumentFile,AllLedgerEntries.*,AllLedgerEntries.BillAllocations.Name,AllLedgerEntries.BillAllocations.BillType,AllLedgerEntries.BillAllocations.BillDate,AllLedgerEntries.BillAllocations.Amount,AllInventoryEntries.*,EWayBillDetails.BillNumber,EWayBillDetails.BillDate,EWayBillDetails.TransportDetails.*"
-        : "Date,VoucherTypeName,VoucherNumber,Reference,PartyLedgerName,MasterID,GUID",
-      companyName,
-      dateFrom,
-      dateTo,
-      formulae,
-      filterNames,
-      timeoutMs: CASH_DISCOUNT_READ_MS,
-    })
-  ).filter((voucher) => {
-    if (!/purchase/i.test(String(voucher.voucherType || ""))) return false;
-    if (preferredMasterFormula.length > 0) {
-      return String(voucher.masterId || "").trim() === preferredMasterId;
-    }
-    return normalizeLooseName(voucher.reference) === normalizeLooseName(supplierInvoiceNumber) &&
-      normalizeLooseName(voucher.partyLedgerName) === normalizeLooseName(supplierLedgerName);
-  });
-  let candidates = [];
-  if (options.searchFinancialYear) {
-    let ledgerScoped = null;
-    if (preferredMasterFormula.length === 0) {
-      try {
-        ledgerScoped = await findPurchaseVouchersBySupplierLedger(tallyUrl, {
-          companyName,
-          supplierLedgerName,
-          supplierInvoiceNumber,
-          dateFrom: searchRange.dateFrom,
-          dateTo: searchRange.dateTo,
-          exportCollection,
-        });
-      } catch (error) {
-        // An unreadable ledger list must not weaken the duplicate check: scan the year instead.
-        console.warn(`Supplier-scoped purchase lookup failed; scanning the year instead: ${error instanceof Error ? error.message : error}`);
-      }
-    }
-    if (ledgerScoped) {
-      candidates = ledgerScoped;
-    } else {
-      for (const chunk of cashDiscountVoucherDateChunks(searchRange.dateFrom, searchRange.dateTo)) {
-        candidates.push(...await exportCandidates(chunk.dateFrom, chunk.dateTo, false));
-        if (candidates.length > 1) break;
-        // Between month scans, let a waiting screen read have its turn with Tally.
-        await yieldTallyLane();
-      }
-    }
-    if (candidates.length === 1) {
-      const candidateDate = normalizeTallyDate(candidates[0].date) || voucherDate;
-      candidates = await exportCandidates(candidateDate, candidateDate, true);
-    }
-  } else {
-    candidates = await exportCandidates(searchRange.dateFrom, searchRange.dateTo, true);
-  }
-
-  if (candidates.length === 0) {
-    return {
-      success: true,
-      result: {
-        verificationStatus: "missing",
-        supplierInvoiceNumber,
-        supplierLedgerName,
-        candidates: [],
-      },
-    };
-  }
-
-  if (candidates.length > 1) {
-    return {
-      success: true,
-      result: {
-        verificationStatus: "ambiguous",
-        supplierInvoiceNumber,
-        supplierLedgerName,
-        candidates: candidates.slice(0, 10),
-      },
-    };
-  }
-
-  const voucher = candidates[0];
-  const differences = purchaseVoucherReadbackComparison(voucher, payload, options.comparisonOptions);
-  return {
-    success: true,
-    result: {
-      verificationStatus: differences.length === 0 ? "verified" : "mismatch",
-      differences,
-      voucherId: voucher.masterId || voucher.voucherNumber || null,
-      masterId: voucher.masterId || null,
-      voucherNumber: voucher.voucherNumber || null,
-      guid: voucher.guid || null,
-      voucherDate: normalizeTallyDate(voucher.date),
-      supplierInvoiceNumber,
-      supplierLedgerName,
-      voucher,
-    },
-  };
-}
-
-function purchasePayloadMasterNames(payload) {
-  const ledgerNames = [
-    payload?.supplierLedgerName,
-    ...(Array.isArray(payload?.items) ? payload.items.map((item) => item?.purchaseLedgerName) : []),
-    ...(Array.isArray(payload?.charges) ? payload.charges.map((entry) => entry?.name) : []),
-    ...(Array.isArray(payload?.withholdings) ? payload.withholdings.map((entry) => entry?.name) : []),
-    ...Object.values(payload?.ledgers && typeof payload.ledgers === "object" ? payload.ledgers : {})
-      .map((entry) => entry?.name),
-  ].filter(Boolean);
-  const stockItemNames = (Array.isArray(payload?.items) ? payload.items : [])
-    .map((item) => item?.stockItemName)
-    .filter(Boolean);
-  const godownNames = (Array.isArray(payload?.items) ? payload.items : [])
-    .map((item) => item?.godownName)
-    .filter(Boolean);
-  return {
-    ledgerNames: Array.from(new Set(ledgerNames.map((name) => String(name).trim()).filter(Boolean))),
-    stockItemNames: Array.from(new Set(stockItemNames.map((name) => String(name).trim()).filter(Boolean))),
-    godownNames: Array.from(new Set(godownNames.map((name) => String(name).trim()).filter(Boolean))),
-  };
-}
-
-function purchaseProposedVoucherNumber(payload) {
-  const invoiceNumber = String(payload?.supplierInvoiceNumber || "").trim();
-  const isoDate = toIsoLikeDate(payload?.supplierInvoiceDate || payload?.voucherDate);
-  const [year, month, day] = isoDate.split("-");
-  const monthName = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(month) - 1];
-  return invoiceNumber && monthName
-    ? `${invoiceNumber} / ${day}-${monthName}-${year.slice(-2)}`
-    : invoiceNumber;
-}
-
-async function readPurchaseVoucherNumbering(tallyUrl, companyName) {
-  const xml = await exportTallyCollection(tallyUrl, {
-    collectionName: "Kalika Purchase Voucher Type Configuration",
-    tallyType: "VoucherType",
-    fetchFields: "Name,Parent,NumberingMethod,MethodOfVoucherNumbering",
-    companyName,
-  });
-  const block = extractBlocks(xml, "VOUCHERTYPE").find((entry) =>
-    normalizeLooseName(getAttribute(entry, "NAME") || getTagText(entry, "NAME")) === "purchase"
-  );
-  const method = block
-    ? cleanXmlText(
-        getTagText(block, "NUMBERINGMETHOD") ||
-        getTagText(block, "METHODOFVOUCHERNUMBERING")
-      )
-    : "";
-  return {
-    method: method || "Automatic",
-    acceptsProvidedNumber: /manual|override/i.test(method),
-  };
-}
-
-function purchaseValidationExceptionApproved(payload, code, lineId = null) {
-  const approvedBlockers = Array.isArray(payload?.validationOverrides?.blockers)
-    ? payload.validationOverrides.blockers
-    : [];
-  const acknowledgedWarnings = Array.isArray(payload?.validationAcknowledgement?.warnings)
-    ? payload.validationAcknowledgement.warnings
-    : [];
-  return [...approvedBlockers, ...acknowledgedWarnings].some((entry) => {
-    if (String(entry?.code || "") !== code) return false;
-    const approvedLineId = String(entry?.lineId || "").trim();
-    return !approvedLineId || !lineId || approvedLineId === String(lineId);
-  });
-}
-
-async function validatePurchasePayloadMasters(tallyUrl, companyName, payload) {
-  const { ledgerNames, stockItemNames, godownNames } = purchasePayloadMasterNames(payload);
-  if (ledgerNames.length === 0 || stockItemNames.length === 0) {
-    throw new Error("Purchase voucher is missing its selected Tally ledgers or stock items.");
-  }
-
-  const ledgerFilterName = "KalikaRequestedPurchaseLedger";
-  const stockFilterName = "KalikaRequestedPurchaseStock";
-  const godownFilterName = "KalikaRequestedPurchaseGodown";
-  // Tally's HTTP listener is effectively serial. Keep targeted master reads on
-  // one lane so a large company cannot make Tally process overlapping exports.
-  const ledgerXml = await exportTallyCollection(tallyUrl, {
-      collectionName: "Kalika Validate Purchase Ledgers",
-      tallyType: "Ledger",
-      fetchFields: "Name,Parent,GUID,PartyGSTIN,TaxType,GSTDutyHead,RateOfTaxCalculation",
-      companyName,
-      formulae: [{
-        name: ledgerFilterName,
-        formula: buildRequestedLedgerFormula(ledgerNames, ["$Name"]),
-      }],
-      filterNames: [ledgerFilterName],
-    });
-  const stockXml = await exportTallyCollection(tallyUrl, {
-      collectionName: "Kalika Validate Purchase Stock",
-      tallyType: "StockItem",
-      fetchFields: "Name,Parent,GUID,BaseUnits,OriginalBaseUnits,GSTHSNCode,HSNCode",
-      companyName,
-      formulae: [{
-        name: stockFilterName,
-        formula: buildRequestedLedgerFormula(stockItemNames, ["$Name"]),
-      }],
-      filterNames: [stockFilterName],
-    });
-  const godownXml = godownNames.length > 0
-      ? await exportTallyCollection(tallyUrl, {
-          collectionName: "Kalika Validate Purchase Godowns",
-          tallyType: "Godown",
-          fetchFields: "Name,Parent,GUID",
-          companyName,
-          formulae: [{
-            name: godownFilterName,
-            formula: buildRequestedLedgerFormula(godownNames, ["$Name"]),
-          }],
-          filterNames: [godownFilterName],
-        })
-      : "";
-
-  const liveLedgerByName = new Map(parseMasterCollection(ledgerXml, "LEDGER").map((master) => [normalizeLooseName(master.name), master]));
-  const liveStockByName = new Map(parseMasterCollection(stockXml, "STOCKITEM").map((master) => [normalizeLooseName(master.name), master]));
-  const liveGodownNames = new Set(parseMasterCollection(godownXml, "GODOWN").map((master) => normalizeLooseName(master.name)));
-  const missingLedgers = ledgerNames.filter((name) => !liveLedgerByName.has(normalizeLooseName(name)));
-  const missingStockItems = stockItemNames.filter((name) => !liveStockByName.has(normalizeLooseName(name)));
-  const missingGodowns = godownNames.filter((name) => !liveGodownNames.has(normalizeLooseName(name)));
-  if (missingLedgers.length > 0 || missingStockItems.length > 0 || missingGodowns.length > 0) {
-    throw new Error([
-      missingLedgers.length > 0 ? `Ledger no longer exists in live Tally: ${missingLedgers.join(", ")}.` : "",
-      missingStockItems.length > 0 ? `Stock item no longer exists in live Tally: ${missingStockItems.join(", ")}.` : "",
-      missingGodowns.length > 0 ? `Godown no longer exists in live Tally: ${missingGodowns.join(", ")}.` : "",
-      "Refresh Purchase masters and review the changed selection before posting.",
-    ].filter(Boolean).join(" "));
-  }
-
-  const supplier = liveLedgerByName.get(normalizeLooseName(payload?.supplierLedgerName));
-  const expectedSupplierGstin = String(payload?.supplierGstin || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  const liveSupplierGstin = String(supplier?.gstin || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (
-    expectedSupplierGstin &&
-    liveSupplierGstin &&
-    expectedSupplierGstin !== liveSupplierGstin &&
-    !purchaseValidationExceptionApproved(payload, "SUPPLIER_LEDGER_GSTIN_MISMATCH")
-  ) {
-    throw new Error(`${supplier.name} now uses GSTIN ${supplier.gstin} in Tally, not ${payload.supplierGstin}. Refresh and review the supplier.`);
-  }
-
-  for (const charge of Array.isArray(payload?.charges) ? payload.charges : []) {
-    if (!["cgst", "sgst", "igst"].includes(charge?.kind)) continue;
-    const liveLedger = liveLedgerByName.get(normalizeLooseName(charge?.name));
-    if (!liveLedger) continue;
-    const identity = [liveLedger.name, liveLedger.parent, liveLedger.raw?.taxType, liveLedger.raw?.gstDutyHead]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-    if (/\boutput\b|\bsales?\b/.test(identity)) {
-      throw new Error(`${liveLedger.name} is an output/sales tax ledger in Tally and cannot be used for Purchase input tax.`);
-    }
-    const wrongTaxRole =
-      (charge.kind === "cgst" && /\b(sgst|igst|state tax|integrated tax)\b/.test(identity)) ||
-      (charge.kind === "sgst" && /\b(cgst|igst|central tax|integrated tax)\b/.test(identity)) ||
-      (charge.kind === "igst" && /\b(cgst|sgst|central tax|state tax)\b/.test(identity));
-    if (wrongTaxRole) {
-      throw new Error(`${liveLedger.name} no longer matches the selected ${String(charge.kind).toUpperCase()} role in Tally.`);
-    }
-    const expectedRate = Number(charge?.rate);
-    const liveRate = Number(liveLedger.taxRate);
-    if (Number.isFinite(expectedRate) && Number.isFinite(liveRate) && Math.abs(expectedRate - liveRate) > 0.0001) {
-      throw new Error(`${liveLedger.name} now uses ${liveLedger.taxRate}% in Tally, not ${charge.rate}%. Refresh and review the tax allocation.`);
-    }
-  }
-
-  for (const item of Array.isArray(payload?.items) ? payload.items : []) {
-    const liveStock = liveStockByName.get(normalizeLooseName(item?.stockItemName));
-    const selectedUnit = normalizeLooseName(item?.unit);
-    const liveUnit = normalizeLooseName(liveStock?.unitName);
-    if (
-      selectedUnit &&
-      liveUnit &&
-      selectedUnit !== liveUnit &&
-      !purchaseValidationExceptionApproved(payload, "STOCK_ITEM_UNIT_MISMATCH", item?.lineId)
-    ) {
-      throw new Error(`${liveStock.name} now uses ${liveStock.unitName} in Tally, not ${item.unit}. Refresh and review the item.`);
-    }
-    const selectedHsn = String(item?.hsn || "").replace(/\D/g, "");
-    const liveHsn = String(liveStock?.hsnCode || "").replace(/\D/g, "");
-    if (
-      selectedHsn &&
-      liveHsn &&
-      selectedHsn !== liveHsn &&
-      !purchaseValidationExceptionApproved(payload, "STOCK_ITEM_HSN_MISMATCH", item?.lineId)
-    ) {
-      throw new Error(`${liveStock.name} now uses HSN ${liveStock.hsnCode} in Tally, not ${item.hsn}. Refresh and review the item.`);
-    }
-  }
+  return verifyPurchaseVoucherInTallyModule(config, payload, options, dependencies, purchaseBridgeHelpers());
 }
 
 async function postPurchaseVoucher(tallyUrl, payload, companyName, options = {}) {
-  const totalStartedAt = Date.now();
-  const timings = {};
-  const measure = async (name, operation) => {
-    const startedAt = Date.now();
-    try {
-      return await operation();
-    } finally {
-      timings[`${name}Ms`] = Date.now() - startedAt;
-    }
-  };
-  options.onStage?.("checking_duplicates");
-  const preflight = await measure("duplicateCheck", () =>
-    verifyPurchaseVoucherInTally(
-      { tallyUrl, companyName },
-      payload,
-      {
-        searchFinancialYear: true,
-        comparisonOptions: {
-          ignoreVoucherDate: true,
-          ignoreBillDate: true,
-          ignoreSourceDocumentIdentity: true,
-        },
-      },
-    )
-  );
-  if (preflight.result?.verificationStatus === "verified") {
-    timings.totalMs = Date.now() - totalStartedAt;
-    const exactDifferences = existingPurchaseVoucherAttachmentDifferences(
-      preflight.result.voucher,
-      payload
-    );
-    if (exactDifferences.length > 0) {
-      return {
-        outcome: {
-          success: false,
-          error:
-            "The Purchase voucher already exists in Tally, but its source PDF attachment does not match. " +
-            "Repair the existing voucher instead of creating a duplicate.",
-          result: {
-            possibleDuplicateInTally: true,
-            attachmentRepairRequired: true,
-            differences: exactDifferences,
-            verification: preflight.result,
-            timings,
-          },
-        },
-        xml: null,
-      };
-    }
-    return {
-      outcome: {
-        success: true,
-        result: {
-          ...preflight.result,
-          alreadyInTally: true,
-          sourceDocumentVerified: Boolean(payload?.sourceDocumentPath),
-          created: 0,
-          altered: 0,
-          timings,
-        },
-      },
-      xml: null,
-    };
-  }
-  if (["ambiguous", "mismatch"].includes(preflight.result?.verificationStatus)) {
-    timings.totalMs = Date.now() - totalStartedAt;
-    return {
-      outcome: {
-        success: false,
-        error: "An existing purchase voucher with this supplier invoice needs review before posting.",
-        result: {
-          possibleDuplicateInTally: true,
-          verification: preflight.result,
-          timings,
-        },
-      },
-      xml: null,
-    };
-  }
-  if (payload?.verificationOnly === true) {
-    timings.totalMs = Date.now() - totalStartedAt;
-    return {
-      outcome: {
-        success: true,
-        result: {
-          ...preflight.result,
-          verificationOnly: true,
-          verifiedAbsent: preflight.result?.verificationStatus === "missing",
-          created: 0,
-          altered: 0,
-          timings,
-        },
-      },
-      xml: null,
-    };
-  }
-
-  await yieldTallyLane();
-  options.onStage?.("validating_masters");
-  await measure("masterValidation", () =>
-    validatePurchasePayloadMasters(tallyUrl, companyName, payload)
-  );
-  const numbering = await measure("voucherNumberingRead", () =>
-    readPurchaseVoucherNumbering(tallyUrl, companyName)
-  );
-  const proposedVoucherNumber = String(payload?.voucherNumber || purchaseProposedVoucherNumber(payload)).trim();
-  // A fully Automatic Tally voucher type ignores imported VOUCHERNUMBER values.
-  // Only send the number displayed in Kalika when the live Voucher Type permits
-  // manual input/override; otherwise omit it and read Tally's assigned number
-  // back after creation.
-  const numberedPayload = numbering.acceptsProvidedNumber && proposedVoucherNumber
-    ? { ...payload, useCustomVoucherNumber: true, voucherNumber: proposedVoucherNumber }
-    : { ...payload, useCustomVoucherNumber: false, voucherNumber: undefined };
-  // Previously queued payloads used the company's Tally address for the consignee.
-  let postingPayload = numberedPayload;
-  if (payload?.ewayBill && payload.ewayBill.toAddress === undefined) {
-    const companyAddress = await readCompanyAddress(tallyUrl, companyName).catch(() => null);
-    if (companyAddress) {
-      postingPayload = { ...numberedPayload, ewayBill: { ...payload.ewayBill, consignee: companyAddress } };
-    }
-  }
-  let xml = buildPurchaseVoucherXml(postingPayload, companyName);
-  let importOutcome;
-  // Last turn for waiting reads before the save, which holds Tally for up to a minute.
-  await yieldTallyLane();
-  try {
-    options.onStage?.("importing_voucher");
-    importOutcome = requireCreatedVoucher(
-      await measure("voucherImport", () => invokeTallyXml(tallyUrl, xml, PURCHASE_IMPORT_TIMEOUT_MS))
-    );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const timedOut = /timed out|abort/i.test(message);
-    // Tally normally completes a save we stopped waiting for. Look for the voucher on its
-    // own date (a small read) before reporting the write as uncertain.
-    if (timedOut) {
-      options.onStage?.("verifying_voucher", { lastVchId: null, created: null, altered: null });
-      let timeoutReadback = null;
-      try {
-        timeoutReadback = await measure("timeoutReadback", async () => {
-          let attempt = await verifyPurchaseVoucherInTally({ tallyUrl, companyName }, postingPayload);
-          if (attempt.result?.verificationStatus === "missing") {
-            await new Promise((resolve) => setTimeout(resolve, PURCHASE_TIMEOUT_READBACK_RETRY_MS));
-            attempt = await verifyPurchaseVoucherInTally({ tallyUrl, companyName }, postingPayload);
-          }
-          return attempt;
-        });
-      } catch {
-        timeoutReadback = null;
-      }
-      if (timeoutReadback?.result?.verificationStatus === "verified") {
-        timings.totalMs = Date.now() - totalStartedAt;
-        return {
-          outcome: {
-            success: true,
-            result: {
-              ...timeoutReadback.result,
-              verification: timeoutReadback.result,
-              importTimedOutButVerified: true,
-              sourceDocumentVerified: Boolean(payload?.sourceDocumentPath),
-              voucherNumberingMethod: numbering.method,
-              proposedVoucherNumber: numbering.acceptsProvidedNumber ? proposedVoucherNumber : null,
-              voucherNumberAssignedByTally: !numbering.acceptsProvidedNumber,
-              timings,
-            },
-          },
-          xml,
-        };
-      }
-      timings.totalMs = Date.now() - totalStartedAt;
-      return {
-        outcome: {
-          success: false,
-          error: "The Purchase voucher write was sent to Tally, but its result is uncertain. Verify the existing voucher before retrying.",
-          result: {
-            voucherCreatedButVerificationFailed: true,
-            uncertainWrite: true,
-            uncertaintyReason: "import_timeout",
-            importError: message,
-            timeoutReadbackStatus: timeoutReadback?.result?.verificationStatus ?? "failed",
-            timings,
-          },
-        },
-        xml,
-      };
-    }
-    timings.totalMs = Date.now() - totalStartedAt;
-    return {
-      outcome: {
-        success: false,
-        error: "The Purchase voucher write was sent to Tally, but its result is uncertain. Verify the existing voucher before retrying.",
-        result: {
-          voucherCreatedButVerificationFailed: true,
-          uncertainWrite: true,
-          uncertaintyReason: /timed out|abort/i.test(message) ? "import_timeout" : "import_transport_error",
-          importError: message,
-          timings,
-        },
-      },
-      xml,
-    };
-  }
-  if (!importOutcome.success) {
-    const tallyAnswered = Number(importOutcome.result?.httpStatus || 0) >= 200 &&
-      Number(importOutcome.result?.httpStatus || 0) < 300;
-    const importExceptions = Number(importOutcome.result?.exceptions || 0);
-    if (tallyAnswered && importExceptions > 0) {
-      options.onStage?.("verifying_voucher", {
-        lastVchId: importOutcome.result?.lastVchId ?? null,
-        created: importOutcome.result?.created ?? null,
-        exceptions: importExceptions,
-      });
-      try {
-        const exceptionReadback = await measure("exceptionReadbackVerification", () =>
-          verifyPurchaseVoucherInTally(
-            { tallyUrl, companyName },
-            postingPayload,
-            {
-              preferredMasterId: importOutcome.result?.lastVchId,
-              searchFinancialYear: true,
-              comparisonOptions: {
-                ignoreVoucherDate: true,
-                ignoreBillDate: true,
-                ignoreSourceDocumentIdentity: true,
-              },
-            }
-          )
-        );
-        timings.totalMs = Date.now() - totalStartedAt;
-        if (exceptionReadback.result?.verificationStatus === "verified") {
-          return {
-            outcome: {
-              success: true,
-              result: {
-                ...(importOutcome.result || {}),
-                ...exceptionReadback.result,
-                verification: exceptionReadback.result,
-                importReportedException: true,
-                sourceDocumentVerified: Boolean(payload?.sourceDocumentPath),
-                voucherNumberingMethod: numbering.method,
-                proposedVoucherNumber: numbering.acceptsProvidedNumber ? proposedVoucherNumber : null,
-                voucherNumberAssignedByTally: !numbering.acceptsProvidedNumber,
-                timings,
-              },
-            },
-            xml,
-          };
-        }
-        if (exceptionReadback.result?.verificationStatus === "missing") {
-          return {
-            outcome: {
-              success: false,
-              error:
-                `Tally moved the Purchase voucher to Import Exceptions (${importExceptions} exception${importExceptions === 1 ? "" : "s"}). ` +
-                "No voucher was created. Clear or resolve that Import Exception in Tally before retrying; the connector will not send a second import against an abandoned exception.",
-              result: {
-                ...(importOutcome.result || {}),
-                verification: exceptionReadback.result,
-                verifiedAbsent: true,
-                voucherCreated: false,
-                lastVchId: null,
-                voucherNumber: null,
-                uncertainWrite: false,
-                diagnosedReason: "tally_import_exception_requires_resolution",
-                voucherNumberingMethod: numbering.method,
-                proposedVoucherNumber: numbering.acceptsProvidedNumber ? proposedVoucherNumber : null,
-                timings,
-              },
-            },
-            xml,
-          };
-        }
-        return {
-          outcome: {
-            success: false,
-            error: "Tally returned an import exception and the voucher read-back was inconclusive. Verify the voucher in Tally before retrying.",
-            result: {
-              ...(importOutcome.result || {}),
-              verification: exceptionReadback.result,
-              uncertainWrite: true,
-              uncertaintyReason: "exception_readback_inconclusive",
-              timings,
-            },
-          },
-          xml,
-        };
-      } catch (error) {
-        timings.totalMs = Date.now() - totalStartedAt;
-        return {
-          outcome: {
-            success: false,
-            error: "Tally returned an import exception and the voucher could not be read back. Verify it in Tally before retrying.",
-            result: {
-              ...(importOutcome.result || {}),
-              uncertainWrite: true,
-              uncertaintyReason: "exception_readback_failed",
-              verificationError: error instanceof Error ? error.message : String(error),
-              timings,
-            },
-          },
-          xml,
-        };
-      }
-    }
-    const explained = explainVoucherTallyError(importOutcome, payload);
-    return {
-      outcome: {
-        ...explained,
-        result: {
-          ...(explained.result || {}),
-          uncertainWrite: importOutcome.result?.httpStatus === null || /timed out/i.test(importOutcome.error || ""),
-          uncertaintyReason: /timed out/i.test(importOutcome.error || "") ? "import_timeout" : null,
-        },
-      },
-      xml,
-    };
-  }
-
-  // Reads that waited through the save go next; the read-back follows them.
-  await yieldTallyLane();
-  options.onStage?.("verifying_voucher", {
-    lastVchId: importOutcome.result?.lastVchId ?? null,
-    created: importOutcome.result?.created ?? null,
-    altered: importOutcome.result?.altered ?? null,
-  });
-  let readback;
-  try {
-    readback = await measure("readbackVerification", () =>
-      verifyPurchaseVoucherInTally(
-        { tallyUrl, companyName },
-        postingPayload,
-        { preferredMasterId: importOutcome.result?.lastVchId }
-      )
-    );
-  } catch (error) {
-    timings.totalMs = Date.now() - totalStartedAt;
-    return {
-      outcome: {
-        success: false,
-        error: "Tally reported that it created the Purchase voucher, but read-back verification could not complete.",
-        result: {
-          ...(importOutcome.result || {}),
-          voucherCreatedButVerificationFailed: true,
-          uncertainWrite: true,
-          uncertaintyReason: "readback_failed",
-          verificationError: error instanceof Error ? error.message : String(error),
-          timings,
-        },
-      },
-      xml,
-    };
-  }
-  timings.totalMs = Date.now() - totalStartedAt;
-  const verified = readback.result?.verificationStatus === "verified";
-  return {
-    outcome: verified
-      ? {
-          success: true,
-          result: {
-            ...(importOutcome.result || {}),
-            ...readback.result,
-            verification: readback.result,
-            sourceDocumentVerified: Boolean(payload?.sourceDocumentPath),
-            retriedWithDefaultInventoryAllocation: false,
-            voucherNumberingMethod: numbering.method,
-            proposedVoucherNumber: numbering.acceptsProvidedNumber ? proposedVoucherNumber : null,
-            voucherNumberAssignedByTally: !numbering.acceptsProvidedNumber,
-            timings,
-          },
-        }
-      : {
-          success: false,
-          error: "Tally created the Purchase voucher, but read-back verification did not match the approved preview.",
-          result: {
-            ...(importOutcome.result || {}),
-            voucherCreatedButVerificationFailed: true,
-            verification: readback.result,
-            retriedWithDefaultInventoryAllocation: false,
-            timings,
-          },
-        },
-    xml,
-  };
+  return postPurchaseVoucherModule(tallyUrl, payload, companyName, options, purchaseBridgeHelpers());
 }
 
 async function postBankVoucher(tallyUrl, payload, companyName) {
@@ -3884,19 +2560,26 @@ function toVoucher(block) {
   const inventoryEntries = extractBlocks(block, "ALLINVENTORYENTRIES.LIST")
     .map((entry) => {
       const batch = extractBlocks(entry, "BATCHALLOCATIONS.LIST")[0] || "";
+      // Strip nested sub-object blocks before reading item-level AMOUNT / QTY so nested batches cannot shadow item totals.
+      const itemHeader = removeTags(entry, ["BATCHALLOCATIONS.LIST", "ACCOUNTINGALLOCATIONS.LIST"]);
+      const signedAmount = parseTallyAmount(getTagText(itemHeader, "AMOUNT") ?? getTagText(entry, "AMOUNT"));
       return ({
-      stockItemName: getTagText(entry, "STOCKITEMNAME"),
-      description: getTagText(entry, "DESCRIPTION"),
+      stockItemName: getTagText(itemHeader, "STOCKITEMNAME") || getTagText(entry, "STOCKITEMNAME"),
+      description: getTagText(itemHeader, "DESCRIPTION") || getTagText(entry, "DESCRIPTION"),
       hsn:
-        getTagText(entry, "HSNOVRDNCLASSIFICATION") ||
-        getTagText(entry, "GSTHSNNAME") ||
-        getTagText(entry, "GSTOVRDNHSNCODE") ||
-        getTagText(entry, "GSTHSNCODE") ||
-        getTagText(entry, "HSNCODE"),
-      quantity: getTagText(entry, "BILLEDQTY") || getTagText(entry, "ACTUALQTY"),
-      rate: getTagText(entry, "RATE"),
-      signedAmount: parseTallyAmount(getTagText(entry, "AMOUNT")),
-      amount: Math.abs(parseTallyAmount(getTagText(entry, "AMOUNT")) ?? 0),
+        getTagText(itemHeader, "HSNOVRDNCLASSIFICATION") ||
+        getTagText(itemHeader, "GSTHSNNAME") ||
+        getTagText(itemHeader, "GSTOVRDNHSNCODE") ||
+        getTagText(itemHeader, "GSTHSNCODE") ||
+        getTagText(itemHeader, "HSNCODE"),
+      quantity:
+        getTagText(itemHeader, "BILLEDQTY") ||
+        getTagText(itemHeader, "ACTUALQTY") ||
+        getTagText(entry, "BILLEDQTY") ||
+        getTagText(entry, "ACTUALQTY"),
+      rate: getTagText(itemHeader, "RATE") || getTagText(entry, "RATE"),
+      signedAmount,
+      amount: Math.abs(signedAmount ?? 0),
       godownName: getTagText(batch, "GODOWNNAME") || getTagText(batch, "DESTINATIONGODOWNNAME"),
       batchName: getTagText(batch, "BATCHNAME"),
       purchaseLedgerName:
@@ -3942,6 +2625,7 @@ function toVoucher(block) {
     alterId: getTagText(block, "ALTERID"),
     guid: getTagText(block, "GUID"),
     isCancelled: getTagText(block, "ISCANCELLED"),
+    isOptional: getTagText(block, "ISOPTIONAL"),
     sourceDocumentPath: getUdfTagText(block, "KALIKASOURCEDOCUMENTPATH"),
     sourceDocumentName: getUdfTagText(block, "KALIKASOURCEDOCUMENTNAME"),
     sourceDocumentSha256: getUdfTagText(block, "KALIKASOURCEDOCUMENTSHA256"),
@@ -7291,219 +5975,17 @@ async function sendCommandResult(config, command, outcome, existingOutboxItem = 
   return payload;
 }
 
-function safeDocumentPathSegment(value, fallback) {
-  const sanitized = String(value || "")
-    .trim()
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
-    .replace(/[.\s]+$/g, "")
-    .slice(0, 100);
-  return sanitized || fallback;
+// Purchase source document storage lives in ./purchase/document-storage.mjs.
+export function downloadTrustedDocument(url, options = {}) {
+  return downloadTrustedDocumentModule(url, { ...options, trustedCaCertificates });
 }
 
-export function downloadTrustedDocument(url, { timeoutMs = 60_000, redirectCount = 0 } = {}) {
-  return new Promise((resolve, reject) => {
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(url);
-    } catch {
-      reject(new Error("The source invoice download link is invalid."));
-      return;
-    }
-
-    const client = parsedUrl.protocol === "https:" ? https : http;
-    const request = client.get(parsedUrl, {
-      ...(parsedUrl.protocol === "https:" ? { ca: trustedCaCertificates() } : {}),
-      headers: { Accept: "application/pdf,*/*;q=0.8" },
-    }, (response) => {
-      const status = response.statusCode || 0;
-      const location = response.headers.location;
-      if (status >= 300 && status < 400 && location) {
-        response.resume();
-        if (redirectCount >= 5) {
-          reject(new Error("The source invoice download redirected too many times."));
-          return;
-        }
-        resolve(downloadTrustedDocument(new URL(location, parsedUrl).toString(), {
-          timeoutMs,
-          redirectCount: redirectCount + 1,
-        }));
-        return;
-      }
-      if (status < 200 || status >= 300) {
-        response.resume();
-        reject(new Error(`The source invoice download returned HTTP ${status || "unknown"}.`));
-        return;
-      }
-
-      const declaredLength = Number(response.headers["content-length"] || 0);
-      if (declaredLength > MAX_PURCHASE_SOURCE_PDF_BYTES) {
-        response.destroy();
-        reject(new Error("The source invoice PDF is larger than the 50 MiB connector limit."));
-        return;
-      }
-
-      const chunks = [];
-      let receivedBytes = 0;
-      response.on("data", (chunk) => {
-        receivedBytes += chunk.length;
-        if (receivedBytes > MAX_PURCHASE_SOURCE_PDF_BYTES) {
-          response.destroy(new Error("The source invoice PDF is larger than the 50 MiB connector limit."));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on("end", () => resolve(Buffer.concat(chunks)));
-      response.on("error", reject);
-    });
-
-    request.setTimeout(timeoutMs, () => {
-      request.destroy(new Error("The source invoice download timed out after 60 seconds."));
-    });
-    request.on("error", (error) => {
-      const detail = error instanceof Error ? error.message : String(error);
-      reject(new Error(`The connector could not download the source invoice PDF: ${detail}`));
-    });
+async function materializePurchaseSourceDocument(payload, signal = null) {
+  return materializePurchaseSourceDocumentModule(payload, {
+    configDir: CONFIG_DIR,
+    trustedCaCertificates,
+    signal,
   });
-}
-
-// "<Supplier> <Invoice No>.pdf", safe for Windows (e.g. "/" in invoice
-// numbers becomes "-"), as the client names purchase PDFs by hand.
-export function sharedPurchaseDocumentFileName(payload) {
-  const base = `${String(payload?.supplierLedgerName || "").trim()} ${String(payload?.supplierInvoiceNumber || "").trim()}`
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
-    .replace(/\s+/g, " ")
-    .replace(/[.\s]+$/g, "")
-    .trim()
-    .slice(0, 150);
-  return `${base || "Purchase invoice"}.pdf`;
-}
-
-// Saves the source PDF directly in the company's shared purchase folder.
-// Never overwrites a different file: an identical file is reused, otherwise
-// " (2)", " (3)" … is appended.
-async function saveToSharedPurchaseFolder(payload, folder, downloadUrl, documentId) {
-  if (!/^https?:\/\//i.test(downloadUrl)) throw new Error("Purchase source document does not have a valid download URL.");
-  const bytes = await downloadTrustedDocument(downloadUrl);
-  if (bytes.length === 0 || bytes.length > MAX_PURCHASE_SOURCE_PDF_BYTES) {
-    throw new Error("The source invoice PDF is empty or larger than the 50 MiB connector limit.");
-  }
-  if (bytes.subarray(0, 5).toString("ascii") !== "%PDF-") throw new Error("The downloaded source invoice is not a valid PDF.");
-  const sha256 = createHash("sha256").update(bytes).digest("hex").toUpperCase();
-  const preferred = sharedPurchaseDocumentFileName(payload);
-  const stem = preferred.replace(/\.pdf$/i, "");
-  for (let attempt = 1; attempt <= 50; attempt += 1) {
-    const fileName = attempt === 1 ? preferred : `${stem} (${attempt}).pdf`;
-    const documentPath = path.win32.join(folder, fileName);
-    const existing = await fs.promises.readFile(documentPath).catch((error) => {
-      if (error.code === "ENOENT") return null;
-      throw new Error(`Cannot read the purchase invoice folder (${error.code || error.message}). Check the LAN and share permissions before posting.`);
-    });
-    if (existing && createHash("sha256").update(existing).digest("hex").toUpperCase() !== sha256) continue;
-    if (!existing) {
-      const temporaryPath = `${documentPath}.${randomUUID()}.tmp`;
-      try {
-        await fs.promises.writeFile(temporaryPath, bytes, { flag: "wx" });
-        await fs.promises.rename(temporaryPath, documentPath);
-        const saved = await fs.promises.readFile(documentPath);
-        if (createHash("sha256").update(saved).digest("hex").toUpperCase() !== sha256) {
-          throw new Error("The saved invoice PDF did not match the downloaded file.");
-        }
-      } catch (error) {
-        throw new Error(`Could not save the purchase PDF (${error.code || error.message}). Check the shared folder before posting.`);
-      } finally {
-        await fs.promises.unlink(temporaryPath).catch(() => {});
-      }
-    }
-    return { ...payload, sourceDocumentPath: documentPath, sourceDocumentName: fileName, sourceDocumentSha256: sha256, sourceDocumentId: documentId };
-  }
-  throw new Error(`Too many different files are already named "${preferred}" in the shared purchase folder.`);
-}
-
-async function materializePurchaseSourceDocument(payload) {
-  const source = payload?.sourceDocument;
-  if (!source || typeof source !== "object") {
-    return payload;
-  }
-
-  const downloadUrl = String(source.downloadUrl || "").trim();
-  const documentId = safeDocumentPathSegment(source.id, "source-document");
-  const companyName = safeDocumentPathSegment(payload?.companyName, "Tally company");
-  const originalName = safeDocumentPathSegment(source.name, "source-invoice.pdf");
-  const fileName = /\.pdf$/i.test(originalName) ? originalName : `${originalName}.pdf`;
-  const configuredFolder = String(payload?.sourceDocumentFolder || '').trim();
-  const documentRoot = configuredFolder ? validatePurchaseDocumentFolder(configuredFolder) : path.join(path.dirname(CONFIG_DIR), 'attachments');
-  if (configuredFolder) {
-    await testPurchaseDocumentFolder(configuredFolder);
-    return saveToSharedPurchaseFolder(payload, documentRoot, downloadUrl, String(source.id || documentId).trim() || documentId);
-  }
-  const documentDir = path.join(
-    documentRoot,
-    companyName,
-    "Purchase",
-    documentId
-  );
-  const documentPath = path.join(documentDir, fileName);
-  const existingBytes = await fs.promises.readFile(documentPath).catch(error => {
-    if (error.code === 'ENOENT') return null;
-    throw new Error(`Cannot read the purchase invoice folder (${error.code || error.message}). Check the LAN and share permissions before posting.`);
-  });
-  if (existingBytes && !configuredFolder) {
-    if (
-      existingBytes.length > 0 &&
-      existingBytes.length <= MAX_PURCHASE_SOURCE_PDF_BYTES &&
-      existingBytes.subarray(0, 5).toString("ascii") === "%PDF-"
-    ) {
-      return {
-        ...payload,
-        sourceDocumentPath: documentPath,
-        sourceDocumentName: fileName,
-        sourceDocumentSha256: createHash("sha256").update(existingBytes).digest("hex").toUpperCase(),
-        sourceDocumentId: String(source.id || documentId).trim() || documentId,
-        sourceDocumentCacheHit: true,
-      };
-    }
-  }
-  if (!/^https?:\/\//i.test(downloadUrl)) {
-    throw new Error("Purchase source document does not have a valid download URL.");
-  }
-
-  const bytes = await downloadTrustedDocument(downloadUrl);
-  if (bytes.length === 0 || bytes.length > MAX_PURCHASE_SOURCE_PDF_BYTES) {
-    throw new Error("The source invoice PDF is empty or larger than the 50 MiB connector limit.");
-  }
-  if (bytes.subarray(0, 5).toString("ascii") !== "%PDF-") {
-    throw new Error("The downloaded source invoice is not a valid PDF.");
-  }
-
-  const sha256 = createHash("sha256").update(bytes).digest("hex").toUpperCase();
-  await fs.promises.mkdir(documentDir, { recursive: true });
-
-  const existingSha256 = existingBytes
-    ? createHash("sha256").update(existingBytes).digest("hex").toUpperCase()
-    : null;
-  if (existingSha256 !== sha256) {
-    const temporaryPath = `${documentPath}.${randomUUID()}.tmp`;
-    try {
-      await fs.promises.writeFile(temporaryPath, bytes, { flag: 'wx' });
-      await fs.promises.rename(temporaryPath, documentPath);
-      const saved = await fs.promises.readFile(documentPath);
-      if (createHash('sha256').update(saved).digest('hex').toUpperCase() !== sha256) {
-        throw new Error('The saved invoice PDF did not match the downloaded file.');
-      }
-    } catch (error) {
-      throw new Error(`Could not save the purchase PDF (${error.code || error.message}). Check the shared folder before posting.`);
-    } finally {
-      await fs.promises.unlink(temporaryPath).catch(() => {});
-    }
-  }
-
-  return {
-    ...payload,
-    sourceDocumentPath: documentPath,
-    sourceDocumentName: fileName,
-    sourceDocumentSha256: sha256,
-    sourceDocumentId: String(source.id || documentId).trim() || documentId,
-  };
 }
 
 async function assertCommandTarget(config, command) {
@@ -7607,7 +6089,23 @@ async function runCommand(config, command, options = {}) {
           }
           const verificationStatus = verification?.result?.verificationStatus;
           if (["verified", "found"].includes(verificationStatus)) {
-            await sendCommandResult(config, command, verification);
+            const recoveredOutcome = command.commandType === "create_purchase_voucher"
+              ? {
+                  ...verification,
+                  result: {
+                    ...(verification.result || {}),
+                    postingId: command.payload?.postingId,
+                    caseId: command.payload?.caseId,
+                    revision: command.payload?.revision,
+                    idempotencyKey: command.payload?.idempotencyKey,
+                    sourceDocumentAttached: Boolean(
+                      verification.result?.voucher?.sourceDocumentPath ||
+                      verification.result?.voucher?.linkDocumentPath
+                    ),
+                  },
+                }
+              : verification;
+            await sendCommandResult(config, command, recoveredOutcome);
             return;
           }
           if (verification && verificationStatus !== "missing") {
@@ -7804,6 +6302,8 @@ async function runCommand(config, command, options = {}) {
         commandTimings[`${name}Ms`] = Date.now() - startedAt;
       }
     };
+    let finalOutcome;
+    let postedSuccess = false;
     try {
       const reportStage = (phase, details = {}) => {
         failureStage = phase;
@@ -7816,13 +6316,12 @@ async function runCommand(config, command, options = {}) {
           ...details,
         }).catch(() => {});
       };
-      // Tally readiness and the signed source-PDF download are independent.
-      // Starting both together removes the remote document latency from the
-      // otherwise fully sequential posting path.
       reportStage("preparing_source");
       const [live, purchasePayload] = await Promise.all([
         commandMeasure("tallyReadiness", () => testTally(config.tallyUrl)),
-        commandMeasure("sourceDocument", () => withFolderTimeout(() => materializePurchaseSourceDocument(command.payload), 90000)),
+        commandMeasure("sourceDocument", () =>
+          withFolderTimeout((signal) => materializePurchaseSourceDocument(command.payload, signal), 90_000)
+        ),
       ]);
       failureStage = "checking_tally";
       const requestedCompany = String(command.payload?.companyName || "").trim();
@@ -7841,8 +6340,9 @@ async function runCommand(config, command, options = {}) {
         requestedCompany || live.companyName || config.companyName,
         { onStage: reportStage }
       );
-      reportStage(posted.outcome.success ? "complete" : "verification_required");
-      await sendCommandResult(config, command, {
+      postedSuccess = Boolean(posted.outcome.success);
+      reportStage(postedSuccess ? "complete" : "verification_required");
+      finalOutcome = {
         ...posted.outcome,
         result: {
           ...(posted.outcome.result || {}),
@@ -7862,17 +6362,7 @@ async function runCommand(config, command, options = {}) {
             commandTotalMs: Date.now() - commandStartedAt,
           },
         },
-      });
-      const timingSummary = {
-        ...commandTimings,
-        ...(posted.outcome.result?.timings || {}),
-        commandTotalMs: Date.now() - commandStartedAt,
       };
-      console.log(
-        posted.outcome.success
-          ? `Command ${command.id} completed: Purchase voucher verified in Tally. Timings ${JSON.stringify(timingSummary)}`
-          : `Command ${command.id} needs correction: ${posted.outcome.error || "Purchase voucher verification failed."}`
-      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error ?? "Purchase voucher creation failed.");
       const failedBeforeTallyWrite = [
@@ -7884,7 +6374,7 @@ async function runCommand(config, command, options = {}) {
       const userMessage = failedBeforeTallyWrite
         ? `${message} Nothing was sent to Tally; you can safely retry.`
         : `${message} Check whether the voucher exists in Tally before retrying.`;
-      await sendCommandResult(config, command, {
+      finalOutcome = {
         success: false,
         result: {
           postingId: command.payload?.postingId,
@@ -7892,6 +6382,7 @@ async function runCommand(config, command, options = {}) {
           revision: command.payload?.revision,
           idempotencyKey: command.payload?.idempotencyKey,
           failureStage,
+          verifiedAbsent: failedBeforeTallyWrite,
           voucherCreated: failedBeforeTallyWrite ? false : null,
           uncertainWrite: !failedBeforeTallyWrite,
           timings: {
@@ -7900,110 +6391,15 @@ async function runCommand(config, command, options = {}) {
           },
         },
         error: userMessage,
-      });
+      };
       console.log(`Command ${command.id} failed at ${failureStage}: ${userMessage}`);
     }
-    return;
-  }
-
-  if (command.commandType === "post_bank_voucher") {
-    let xml = null;
-    try {
-      const posted = await postBankVoucher(
-        config.tallyUrl,
-        command.payload,
-        command.payload?.companyName || null
-      );
-      xml = posted.xml;
-      const outcome = posted.outcome;
-      await sendCommandResult(config, command, {
-        ...outcome,
-        result: {
-          ...(outcome.result || {}),
-          requestXml: xml ? previewXml(xml) : null,
-          retriedWithLegacyHeader: posted.retriedWithLegacyHeader,
-          transactionId: command.payload?.transactionId,
-          voucherId: outcome.result?.voucherId || command.payload?.referenceNumber || command.id,
-        },
-      });
-      console.log(
-        outcome.success
-          ? outcome.result?.alreadyInTally
-            ? `Command ${command.id} completed: bank transaction already existed in Tally.`
-            : `Command ${command.id} completed: bank voucher posted.`
-          : `Command ${command.id} failed: ${outcome.error || "Tally returned an error."}`
-      );
-      if (!outcome.success) {
-        console.log(`Command ${command.id} Tally request XML: ${previewXml(xml)}`);
-      }
-    } catch (error) {
-      const message =
-        error?.name === "AbortError"
-          ? "Tally did not respond within 30 seconds while posting the bank voucher."
-          : error instanceof Error
-            ? error.message
-            : String(error ?? "Bank voucher posting failed.");
-      await sendCommandResult(config, command, {
-        success: false,
-        error: message,
-        result: {
-          requestXml: xml ? previewXml(xml) : null,
-          commandPayload: command.payload ?? {},
-          transactionId: command.payload?.transactionId,
-          voucherId: command.payload?.referenceNumber || command.id,
-        },
-      });
-      console.log(`Command ${command.id} failed: ${message}`);
-    }
-    return;
-  }
-
-  if (
-    command.commandType === "export_debit_note_pdf" ||
-    (command.commandType === "create_debit_note" && command.payload?.operation === "export_native_pdf")
-  ) {
-    try {
-      const companyName = command.payload?.companyName || null;
-      if (!companyName) {
-        throw new Error("The native PDF export command is missing the Tally company name.");
-      }
-      const voucher = voucherFromConfirmedDebitNotePayload(command.payload);
-      const exportedPdf = await exportNativeDebitNotePdf(
-        companyName,
-        voucher,
-        command.payload?.partyLedgerName,
-        options.renderTallyPrintToPdf
-      );
-      await sendCommandResult(config, command, {
-        success: true,
-        result: {
-          proposalId: command.payload?.proposalId,
-          companyName,
-          voucherId: voucher.masterId,
-          voucherGuid: voucher.guid || null,
-          voucherNumber: voucher.voucherNumber,
-          voucherDate: normalizeDateForCompare(voucher.effectiveDate || voucher.date),
-          openReferenceName: voucher.reference || null,
-          voucherReference: voucher.reference || null,
-          voucherAlterId: voucher.alterId || null,
-          voucherType: voucher.voucherType,
-          partyLedgerName: debitNotePartyName(voucher, command.payload?.partyLedgerName),
-          amount: debitNoteVoucherAmount(voucher),
-          ...exportedPdf,
-        },
-      });
-      console.log(`Command ${command.id} completed: native Tally Debit Note PDF exported.`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error ?? "Native Tally PDF export failed.");
-      await sendCommandResult(config, command, {
-        success: false,
-        error: message,
-        result: {
-          proposalId: command.payload?.proposalId,
-          companyName: command.payload?.companyName || null,
-        },
-      });
-      console.log(`Command ${command.id} failed: ${message}`);
+    // Keep result delivery outside try/catch: a callback HTTP blip is not a Tally write failure; the durable outbox owns retries.
+    await sendCommandResult(config, command, finalOutcome);
+    if (postedSuccess) {
+      console.log(`Command ${command.id} completed: Purchase voucher verified in Tally. Timings ${JSON.stringify(finalOutcome.result?.timings || {})}`);
+    } else if (finalOutcome?.result?.failureStage === undefined) {
+      console.log(`Command ${command.id} needs correction: ${finalOutcome.error || "Purchase voucher verification failed."}`);
     }
     return;
   }
@@ -8315,6 +6711,9 @@ async function sendAgentProgress(config, progress) {
 }
 
 async function runOnce(config, options = {}) {
+  if (typeof flushResultOutbox === "function") {
+    await flushResultOutbox(config).catch(() => {});
+  }
   // A verified Debit Note document needs the already-confirmed voucher fields
   // and the local PDF renderer, not a fresh Tally HTTP call. Claim and finish
   // it before a slow/unreachable Tally heartbeat can hold the customer send
@@ -9183,12 +7582,28 @@ function startCommandWakeChannel(config, executeExclusive, options = {}) {
     socket.send(JSON.stringify([joinRef, ref, topic, event, payload]));
     return ref;
   };
+  let wakeInFlight = false;
+  let wakeQueuedReason = null;
   const runWake = async (reason) => {
+    if (wakeInFlight) {
+      wakeQueuedReason = reason;
+      return;
+    }
+    wakeInFlight = true;
+    let currentReason = reason;
     try {
-      const processed = await executeExclusive(() => drainPendingCommands(config, options), { priority: 90 });
-      if (processed > 0) log("info", `Processed ${processed} queued Tally command${processed === 1 ? "" : "s"} after ${reason}.`);
-    } catch (error) {
-      log("error", error instanceof Error ? error.message : "Immediate Tally command check failed.");
+      while (currentReason) {
+        wakeQueuedReason = null;
+        try {
+          const processed = await executeExclusive(() => drainPendingCommands(config, options), { priority: 90 });
+          if (processed > 0) log("info", `Processed ${processed} queued Tally command${processed === 1 ? "" : "s"} after ${currentReason}.`);
+        } catch (error) {
+          log("error", error instanceof Error ? error.message : "Immediate Tally command check failed.");
+        }
+        currentReason = wakeQueuedReason;
+      }
+    } finally {
+      wakeInFlight = false;
     }
   };
   const scheduleReconnect = () => {
@@ -10007,6 +8422,7 @@ export {
   adoptHeartbeatIdentity,
   buildRequestedLedgerFormula,
   buildPurchaseVoucherXml,
+  sharedPurchaseDocumentFileName,
   cashDiscountFinancialYearRange,
   deleteConfig,
   disconnectBridge,

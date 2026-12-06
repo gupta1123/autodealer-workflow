@@ -766,8 +766,12 @@ export function CaseMismatchPage({ caseId }: { caseId: string }) {
     checking: true,
   });
   const [allowedTallyBlockerKeys, setAllowedTallyBlockerKeys] = useState<Set<string>>(() => new Set());
+  const allowedTallyBlockerKeyList = useMemo(() => Array.from(allowedTallyBlockerKeys), [allowedTallyBlockerKeys]);
   const [refreshingTallyHeader, setRefreshingTallyHeader] = useState(false);
   const tallyPurchaseRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const handleTallyRefreshReady = useCallback((refresh: () => Promise<void>) => {
+    tallyPurchaseRefreshRef.current = refresh;
+  }, []);
   const handleTallyValidationStateChange = useCallback((next: TallyPurchaseValidationState) => {
     setTallyValidationState(next);
   }, []);
@@ -1482,10 +1486,8 @@ export function CaseMismatchPage({ caseId }: { caseId: string }) {
                       }
                       onHeaderStateChange={setTallyHeaderState}
                       onValidationStateChange={handleTallyValidationStateChange}
-                      allowedBlockerKeys={Array.from(allowedTallyBlockerKeys)}
-                      onRefreshReady={(refresh) => {
-                        tallyPurchaseRefreshRef.current = refresh;
-                      }}
+                      allowedBlockerKeys={allowedTallyBlockerKeyList}
+                      onRefreshReady={handleTallyRefreshReady}
                     />
                   </div>
                 ) : null}

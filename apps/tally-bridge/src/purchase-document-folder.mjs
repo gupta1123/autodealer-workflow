@@ -14,11 +14,18 @@ export function validatePurchaseDocumentFolder(value) {
 }
 
 export async function withFolderTimeout(operation, milliseconds = 15000) {
+  const controller = new AbortController();
   let timer;
   try {
-    return await Promise.race([operation(), new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('The shared invoice folder did not respond. Check the LAN connection and try again.')), milliseconds);
-    })]);
+    return await Promise.race([
+      operation(controller.signal),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('The shared invoice folder did not respond. Check the LAN connection and try again.'));
+        }, milliseconds);
+      }),
+    ]);
   } finally { clearTimeout(timer); }
 }
 

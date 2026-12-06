@@ -102,15 +102,21 @@ export async function GET(request: Request) {
     }
 
     const now = new Date().toISOString();
-    const sessionFilter = `protocol_version.eq.0,and(installation_id.eq.${connection.installation_id},session_generation.eq.${connection.session_generation})`;
+    const hasSessionIdentity =
+      typeof connection.installation_id === "string" &&
+      connection.installation_id.trim().length > 0 &&
+      connection.session_generation !== null &&
+      connection.session_generation !== undefined;
+    const sessionFilter = hasSessionIdentity
+      ? `protocol_version.eq.0,and(installation_id.eq.${connection.installation_id},session_generation.eq.${connection.session_generation})`
+      : "protocol_version.eq.0";
     const staleClaimedBefore = new Date(Date.now() - 2 * 60 * 1000).toISOString();
     // A Purchase write runs a financial-year duplicate scan, a save that can take over a
     // minute on a large company, and a read-back, so it gets a longer window before its
     // claim is treated as lost.
     const stalePurchaseClaimedBefore = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-    // A Purchase write may have reached Tally even when the connector result was
-    // lost. Never requeue it automatically: preserve the frozen payload and
-    // require a read-only verification pass before any later create command.
+    // Expire stale claimed commands across ALL sessions of this connection (including
+    // earlier re-paired sessions) so postings are never stranded in "creating".
     const { data: uncertainPurchaseCommands, error: uncertainPurchaseError } = await supabase
       .from("tally_bridge_commands")
       .update({
@@ -119,7 +125,6 @@ export async function GET(request: Request) {
         error: "Purchase write result missing; verify the existing voucher before retrying.",
       })
       .eq("connection_id", connection.id)
-      .or(sessionFilter)
       .eq("command_type", "create_purchase_voucher")
       .eq("status", "claimed")
       .lt("claimed_at", stalePurchaseClaimedBefore)
@@ -199,7 +204,7 @@ export async function GET(request: Request) {
 
     if (commandError) throw commandError;
     if (!commandData) {
-      return jsonWithCors(request, { command: null });
+      return jsonWithCors(request, { command: null, commands: [] });
     }
 
     const command = commandData as unknown as TallyBridgeCommandRow;
@@ -218,7 +223,7 @@ export async function GET(request: Request) {
 
     if (claimError) throw claimError;
     if (!claimedData) {
-      return jsonWithCors(request, { command: null });
+      return jsonWithCors(request, { command: null, commands: [] });
     }
 
     if ((claimedData as TallyBridgeCommandRow).command_type === "create_purchase_voucher") {

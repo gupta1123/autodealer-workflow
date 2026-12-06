@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises';
 
 const source = await readFile(new URL('./bridge.mjs', import.meta.url), 'utf8');
 const start = source.indexOf('async function sendCommandResult(');
-const end = source.indexOf('\nfunction safeDocumentPathSegment', start);
+const end = source.indexOf('\n// Purchase source document storage lives in', start);
 assert.ok(start >= 0 && end > start);
 
 async function deliver(status) {

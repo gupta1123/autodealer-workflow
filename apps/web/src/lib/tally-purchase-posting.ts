@@ -1,6 +1,7 @@
 import { apiFetch } from "@/lib/api-client";
 import { liveValidationMasterRow, liveValidationMetadata } from "@/lib/tally-purchase-live-envelope";
 import { readPreferredTallyConnectionId } from "@/lib/tally-company-selection";
+import { normalizeMasterKey } from "@autodealer/shared/lib/purchase-voucher";
 
 export type TallyPostingIssue = {
   code: string;
@@ -377,7 +378,7 @@ function liveNumber(value: unknown) {
 }
 
 function liveKey(value: unknown) {
-  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return normalizeMasterKey(String(value ?? ""));
 }
 
 function liveWords(value: unknown) {
@@ -691,9 +692,12 @@ export function prepareLiveTallyApprovalContext(
   const selectedStockItemNames = new Set(
     review.lines.map((line) => line.stockItemName).filter(Boolean).map(liveKey)
   );
-  const selectedUnitNames = new Set(
-    review.lines.map((line) => line.unit).filter(Boolean).map(liveKey)
-  );
+  const selectedUnitNames = new Set([
+    ...review.lines.map((line) => line.unit),
+    ...masterOptions.stockItems
+      .filter((option) => selectedStockItemNames.has(liveKey(option.name)))
+      .map((option) => option.unitName ?? ""),
+  ].filter(Boolean).map(liveKey));
   const selectedGodownNames = new Set(
     review.lines.map((line) => line.godownName).filter(Boolean).map(liveKey)
   );
@@ -778,7 +782,9 @@ async function readResponse(response: Response, fallback: string) {
     payload = {};
   }
   if (!response.ok) {
-    throw new Error(typeof payload.error === "string" ? payload.error : raw || fallback);
+    const error = new Error(typeof payload.error === "string" ? payload.error : raw || fallback) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
   }
   return payload as unknown as TallyPostingResponse;
 }
