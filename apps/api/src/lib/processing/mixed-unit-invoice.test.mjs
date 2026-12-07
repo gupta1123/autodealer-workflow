@@ -4,11 +4,14 @@ import fs from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
 
-const source = fs.readFileSync(new URL("./pipeline.ts", import.meta.url), "utf8");
+const source = [
+  fs.readFileSync(new URL("./pipeline/shared-helpers.ts", import.meta.url), "utf8"),
+  fs.readFileSync(new URL("./pipeline/commercial-amounts.ts", import.meta.url), "utf8"),
+].join("\n");
 const ast = ts.createSourceFile("pipeline.ts", source, ts.ScriptTarget.Latest, true);
 const functions = ["parseLooseNumber", "numbersClose", "formatNumberForField", "isClearMagnitudeError", "correctLineItemAmounts"];
 const code = ast.statements.filter(node => ts.isFunctionDeclaration(node) && functions.includes(node.name.text))
-  .map(node => node.getText(ast)).join("\n");
+  .map(node => node.getText(ast).replace(/^export\s+/, "")).join("\n");
 const correct = vm.runInNewContext(ts.transpileModule(code, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText + "\ncorrectLineItemAmounts");

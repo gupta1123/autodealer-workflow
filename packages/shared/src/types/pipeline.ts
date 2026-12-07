@@ -3,6 +3,8 @@ export type FieldKey =
   | "supplierGstin"
   | "buyerName"
   | "buyerGstin"
+  | "shipToName"
+  | "shipToGstin"
   | "poNumber"
   | "poAmendmentNumber"
   | "invoiceNumber"
@@ -36,6 +38,15 @@ export type FieldKey =
   | "sgstRate"
   | "igstRate"
   | "tdsAmount"
+  | "tdsRate"
+  | "tds194qAmount"
+  | "tds194qRate"
+  | "transportTdsAmount"
+  | "transportTdsRate"
+  | "cgstTdsAmount"
+  | "sgstTdsAmount"
+  | "igstTdsAmount"
+  | "gstTdsRate"
   | "tcsAmount"
   | "roundOffAmount"
   | "totalAmount"
@@ -51,6 +62,7 @@ export type FieldKey =
   | "paidAmount"
   | "statementAmount"
   | "freightAmount"
+  | "freightGstRate"
   | "advanceAmount"
   | "toPayAmount"
   | "itemDescription"
@@ -133,9 +145,18 @@ export interface CaseDoc {
   pages: number;
   fields: Partial<Record<FieldKey, string>>;
   lineItems?: CommercialLineItem[];
+  qualityIssues?: ExtractionQualityIssue[];
   md: string;
   sourceFileName?: string;
   sourceHint?: string;
+}
+
+export interface ExtractionQualityIssue {
+  field: FieldKey;
+  originalValue: string;
+  action: "quarantined" | "moved" | "corrected";
+  targetField?: FieldKey;
+  reason: string;
 }
 
 export interface CommercialLineItem {
@@ -219,6 +240,8 @@ export interface Mismatch {
 export interface ComparisonOptions {
   considerFormatting: boolean;
 }
+
+export type CaseAnalysisMode = "standard" | "smart_split";
 
 export type ProcessingStep =
   | "idle"

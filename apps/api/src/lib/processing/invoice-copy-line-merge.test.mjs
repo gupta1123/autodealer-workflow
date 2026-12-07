@@ -5,22 +5,23 @@ import ts from "typescript";
 
 // pipeline.ts pulls in the whole extraction stack, so lift just the line-merge functions
 // (the real source, not a copy) and run them with the two helpers they depend on stubbed.
-const source = readFileSync(new URL("./pipeline.ts", import.meta.url), "utf8");
+const helpersSource = readFileSync(new URL("./pipeline/shared-helpers.ts", import.meta.url), "utf8");
+const copiesSource = readFileSync(new URL("./pipeline/invoice-copies.ts", import.meta.url), "utf8");
 
-function between(start, end) {
-  const from = source.indexOf(start);
-  const to = source.indexOf(end, from);
+function between(src, start, end) {
+  const from = src.indexOf(start);
+  const to = src.indexOf(end, from);
   assert.ok(from >= 0 && to > from, `could not find ${start}`);
-  return source.slice(from, to);
+  return src.slice(from, to);
 }
 
-const lineItemsSource = readFileSync(new URL("../line-items.ts", import.meta.url), "utf8");
+const lineItemsSource = readFileSync(new URL("../../../../../packages/shared/src/lib/line-items.ts", import.meta.url), "utf8");
 const code = [
   lineItemsSource.slice(lineItemsSource.indexOf("export function mergeRowsAcrossCopies("), lineItemsSource.indexOf("function mergeInvoicePageCopies(")),
-  between("function parseLooseNumber(", "function normalizeWeightForDisplay("),
-  between("function formatNumberForField(", "function isClearMagnitudeError("),
-  between("function normalizeInvoiceLineText(", "function compareInvoiceLineItems("),
-  between("function mergeInvoiceLineItem(", "function getInvoiceDocCompletenessScore("),
+  between(helpersSource, "export function parseLooseNumber(", "export function normalizeWeightForDisplay("),
+  between(helpersSource, "export function formatNumberForField(", "export function isClearMagnitudeError("),
+  between(copiesSource, "function normalizeInvoiceLineText(", "function compareInvoiceLineItems("),
+  between(copiesSource, "function mergeInvoiceLineItem(", "function getInvoiceDocCompletenessScore("),
 ].join("\n");
 
 const js = ts.transpileModule(

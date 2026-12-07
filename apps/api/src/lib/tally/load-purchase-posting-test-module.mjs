@@ -42,7 +42,7 @@ export function loadSharedPurchaseVoucherUrl() {
 
 export async function loadPurchasePostingModule() {
   const sharedUrl = loadSharedPurchaseVoucherUrl();
-  const lineItemsUrl = loadTsModule(new URL("../line-items.ts", import.meta.url));
+  const lineItemsUrl = loadTsModule(new URL("../../../../../packages/shared/src/lib/line-items.ts", import.meta.url));
   const commercialFieldsUrl = loadTsModule(new URL("../invoice-commercial-fields.ts", import.meta.url));
   const typesUrl = loadTsModule(new URL("./purchase-posting/types.ts", import.meta.url), {
     "@autodealer/shared/lib/purchase-voucher": sharedUrl,
