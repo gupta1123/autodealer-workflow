@@ -1,58 +1,33 @@
 import { normalizePurchaseAllocations } from "./allocations.mjs";
 import { isEmittablePurchaseEwayBill } from "./voucher-xml.mjs";
 
-function normalizeLoose(value) {
-  return String(value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
-}
+const normalizeLoose = (v) => String(v ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+const normalizeUnitToken = (v) => String(v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const normalizeHsn8 = (v) => String(v ?? "").replace(/\D/g, "").slice(0, 8);
+const closeMoney = (l, r) => Number.isFinite(l) && Number.isFinite(r) && Math.abs(l - r) <= 0.01;
+const shown = (v) => String(v ?? "").trim() || "nothing";
 
-function normalizeUnitToken(value) {
-  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function normalizeHsn8(value) {
-  return String(value ?? "").replace(/\D/g, "").slice(0, 8);
-}
-
-/**
- * Parses Tally quantity strings including alternate units ("10.500 MTS = 10,500 KGS")
- * and compound units ("10-500 MTS").
- */
+/** Parses Tally quantities including alternate ("10.500 MTS = 10,500 KGS") and compound ("10-500 MTS") units. */
 export function parseTallyQuantityString(value) {
   const raw = String(value ?? "").trim();
   if (!raw) return { value: NaN, unit: "" };
   const primary = raw.split("=")[0].trim();
   const compound = primary.match(/^([+-]?[\d,]+)-(\d+)\s*(.*)$/);
-  if (compound) {
-    return {
-      value: Number(`${compound[1].replace(/,/g, "")}.${compound[2]}`),
-      unit: normalizeUnitToken(compound[3]),
-    };
-  }
-  const match = primary.match(/^([+-]?[\d,.]+)\s*(.*)$/);
-  return match
-    ? { value: Number(match[1].replace(/,/g, "")), unit: normalizeUnitToken(match[2]) }
-    : { value: NaN, unit: "" };
+  if (compound) return { value: Number(`${compound[1].replace(/,/g, "")}.${compound[2]}`), unit: normalizeUnitToken(compound[3]) };
+  const m = primary.match(/^([+-]?[\d,.]+)\s*(.*)$/);
+  return m ? { value: Number(m[1].replace(/,/g, "")), unit: normalizeUnitToken(m[2]) } : { value: NaN, unit: "" };
 }
 
 export function parseTallyRateString(value) {
-  const raw = String(value ?? "").trim();
-  const match = raw.match(/^([+-]?[\d,.]+)\s*(?:\/\s*(.*))?$/);
-  return match
-    ? { value: Number(match[1].replace(/,/g, "")), unit: normalizeUnitToken(match[2]) }
-    : { value: NaN, unit: "" };
+  const m = String(value ?? "").trim().match(/^([+-]?[\d,.]+)\s*(?:\/\s*(.*))?$/);
+  return m ? { value: Number(m[1].replace(/,/g, "")), unit: normalizeUnitToken(m[2]) } : { value: NaN, unit: "" };
 }
 
 export function purchaseVoucherFinancialYearRange(value, { normalizeTallyDate }) {
-  const normalized = normalizeTallyDate(value);
-  const match = typeof normalized === "string" ? normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
-  if (!match) return { dateFrom: value, dateTo: value };
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const startYear = month >= 4 ? year : year - 1;
-  return {
-    dateFrom: `${startYear}-04-01`,
-    dateTo: `${startYear + 1}-03-31`,
-  };
+  const m = String(normalizeTallyDate(value) || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return { dateFrom: value, dateTo: value };
+  const startYear = Number(m[2]) >= 4 ? Number(m[1]) : Number(m[1]) - 1;
+  return { dateFrom: `${startYear}-04-01`, dateTo: `${startYear + 1}-03-31` };
 }
 
 export function localIsoDate(date = new Date()) {
@@ -62,312 +37,180 @@ export function localIsoDate(date = new Date()) {
 
 export function purchaseDuplicateSearchRange(voucherDate, today = localIsoDate(), { normalizeTallyDate }) {
   const range = purchaseVoucherFinancialYearRange(voucherDate, { normalizeTallyDate });
-  const voucherDay = normalizeTallyDate(voucherDate);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(range.dateFrom)) || !/^\d{4}-\d{2}-\d{2}$/.test(String(range.dateTo))) {
-    return range;
-  }
-  const latest = [today, voucherDay].filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value))).sort().pop();
-  if (!latest || latest < range.dateFrom || latest >= range.dateTo) return range;
-  return { dateFrom: range.dateFrom, dateTo: latest };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(range.dateFrom)) || !/^\d{4}-\d{2}-\d{2}$/.test(String(range.dateTo))) return range;
+  const latest = [today, normalizeTallyDate(voucherDate)].filter((v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v))).sort().pop();
+  return !latest || latest < range.dateFrom || latest >= range.dateTo ? range : { dateFrom: range.dateFrom, dateTo: latest };
 }
 
 export function isPurchaseSourceDocumentVerified(voucher, payload) {
-  const expectedPath = String(payload?.sourceDocumentPath || "").trim().toLowerCase();
-  if (!expectedPath) return false;
-  const actualPath = String(voucher?.sourceDocumentPath || "").trim().toLowerCase();
-  const addOnPath = String(voucher?.linkDocumentPath || "").trim().toLowerCase();
-  return (Boolean(actualPath) && actualPath === expectedPath) || (Boolean(addOnPath) && addOnPath === expectedPath);
+  const expected = String(payload?.sourceDocumentPath || "").trim().toLowerCase();
+  if (!expected) return false;
+  return [voucher?.sourceDocumentPath, voucher?.linkDocumentPath].some((p) => {
+    const clean = String(p || "").trim().toLowerCase();
+    return Boolean(clean) && clean === expected;
+  });
+}
+
+function compareItems(expectedItems, actualItems, differences) {
+  if (expectedItems.length !== actualItems.length) {
+    differences.push(`Expected ${expectedItems.length} item line(s), Tally returned ${actualItems.length}.`);
+  }
+  const pool = actualItems.map((actual, index) => ({ actual, index, used: false }));
+  const score = (a, e) =>
+    (normalizeLoose(a.stockItemName) === normalizeLoose(e.stockItemName) ? 10 : 0) +
+    (normalizeLoose(a.purchaseLedgerName) === normalizeLoose(e.purchaseLedgerName) ? 6 : 0) +
+    (normalizeHsn8(a.hsn) === normalizeHsn8(e.hsn) ? 4 : 0) +
+    (closeMoney(Number(a.amount || 0), Number(e.taxableAmount)) ? 5 : 0) +
+    (closeMoney(parseTallyQuantityString(a.quantity).value, Number(e.quantity)) ? 3 : 0) +
+    (closeMoney(parseTallyRateString(a.rate).value, Number(e.rate)) ? 2 : 0) +
+    (String(e.godownName || "").trim() && normalizeLoose(a.godownName) === normalizeLoose(e.godownName) ? 2 : 0);
+
+  expectedItems.forEach((expected, index) => {
+    const candidates = pool.filter((c) => !c.used);
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => score(b.actual, expected) - score(a.actual, expected));
+    const matched = candidates[0];
+    matched.used = true;
+    const actual = matched.actual;
+    const n = index + 1;
+
+    if (normalizeLoose(actual.stockItemName) !== normalizeLoose(expected.stockItemName)) differences.push(`Line ${n} stock item differs.`);
+    if (normalizeHsn8(actual.hsn) !== normalizeHsn8(expected.hsn)) differences.push(`Line ${n} HSN differs.`);
+    if (Number.isFinite(Number(expected.taxableAmount)) && !closeMoney(Number(actual.amount || 0), Number(expected.taxableAmount))) differences.push(`Line ${n} taxable amount differs.`);
+    if (normalizeLoose(actual.purchaseLedgerName) !== normalizeLoose(expected.purchaseLedgerName)) differences.push(`Line ${n} purchase ledger differs.`);
+
+    const aq = parseTallyQuantityString(actual.quantity);
+    const ar = parseTallyRateString(actual.rate);
+    const expUnit = normalizeUnitToken(expected.unit);
+    if (!closeMoney(aq.value, Number(expected.quantity))) differences.push(`Line ${n} quantity differs (Tally: ${shown(actual.quantity)}, approved: ${shown(expected.quantity)} ${shown(expected.unit)}).`);
+    if (aq.unit && aq.unit !== expUnit) differences.push(`Line ${n} unit differs (Tally: ${shown(actual.quantity)}, approved: ${shown(expected.unit)}).`);
+    if (!closeMoney(ar.value, Number(expected.rate))) differences.push(`Line ${n} rate differs (Tally: ${shown(actual.rate)}, approved: ${shown(expected.rate)}/${shown(expected.unit)}).`);
+    if (ar.unit && ar.unit !== expUnit) differences.push(`Line ${n} rate unit differs (Tally: ${shown(actual.rate)}, approved: ${shown(expected.unit)}).`);
+    if (String(expected.godownName || "").trim() && normalizeLoose(actual.godownName) !== normalizeLoose(expected.godownName)) differences.push(`Line ${n} godown differs.`);
+    if (String(expected.batchName || "").trim() && normalizeLoose(actual.batchName) !== normalizeLoose(expected.batchName)) differences.push(`Line ${n} batch differs.`);
+    if (Number(actual.signedAmount) >= 0) differences.push(`Line ${n} accounting direction differs.`);
+  });
+}
+
+function compareLedgers(voucher, payload, allocs, expectedPayable, differences) {
+  const partyEntries = (voucher?.ledgerEntries || []).filter((e) => normalizeLoose(e.ledgerName) === normalizeLoose(payload?.supplierLedgerName));
+  if (!partyEntries[0]) differences.push("Supplier ledger allocation was not returned by Tally.");
+  else if (partyEntries.length !== 1) differences.push(`Expected one supplier ledger allocation, Tally returned ${partyEntries.length}.`);
+  else if (Number.isFinite(expectedPayable) && Math.abs(Math.abs(Number(partyEntries[0].amount || 0)) - expectedPayable) > 0.01) differences.push("Final supplier payable differs.");
+
+  const byLedgerSide = new Map();
+  const add = (name, signed, role) => {
+    const trimmed = String(name || "").trim();
+    if (!trimmed || !Number.isFinite(signed) || Math.abs(signed) < 0.005) return;
+    const key = `${normalizeLoose(trimmed)}:${signed < 0 ? "dr" : "cr"}`;
+    const cur = byLedgerSide.get(key) || { name: trimmed, signedAmount: 0, role };
+    cur.signedAmount = Math.round((cur.signedAmount + signed) * 100) / 100;
+    byLedgerSide.set(key, cur);
+  };
+  for (const item of allocs.items) add(item?.purchaseLedgerName, -Math.abs(Number(item?.taxableAmount) || 0), "purchase ledger");
+  for (const c of allocs.charges) add(c.name, c.signedTallyPaise !== undefined ? c.signedTallyPaise / 100 : -Number(c.amount), c.kind || "allocation");
+  for (const d of allocs.withholdings) add(d.name, d.signedTallyPaise !== undefined ? d.signedTallyPaise / 100 : Math.abs(Number(d.amount)), d.kind || "withholding");
+  if (allocs.roundOff) {
+    const r = allocs.roundOff;
+    add(r.name, r.signedTallyPaise !== undefined ? r.signedTallyPaise / 100 : (Number(r.amount) > 0 ? -Math.abs(Number(r.amount)) : Math.abs(Number(r.amount))), "round_off");
+  }
+
+  const expectedRows = [
+    ...(payload?.supplierLedgerName && Number.isFinite(expectedPayable) ? [{ name: payload.supplierLedgerName, signedAmount: expectedPayable, role: "supplier", combinable: false }] : []),
+    ...Array.from(byLedgerSide.values()).map((e) => ({ ...e, combinable: true })),
+  ];
+  const actualRows = (voucher?.ledgerEntries || []).map((e, i) => ({ ...e, index: i, used: false }));
+  for (const exp of expectedRows) {
+    const exact = actualRows.find((a) => !a.used && normalizeLoose(a.ledgerName) === normalizeLoose(exp.name) && closeMoney(Number(a.amount), exp.signedAmount));
+    if (exact) { exact.used = true; continue; }
+    const same = exp.combinable ? actualRows.filter((a) => !a.used && normalizeLoose(a.ledgerName) === normalizeLoose(exp.name) && Math.sign(Number(a.amount)) === Math.sign(exp.signedAmount)) : [];
+    if (same.length > 0 && closeMoney(same.reduce((t, a) => t + Number(a.amount), 0), exp.signedAmount)) {
+      same.forEach((a) => { a.used = true; });
+    } else {
+      differences.push(`${exp.name} ${exp.role} amount or accounting direction differs.`);
+    }
+  }
+  for (const extra of actualRows.filter((a) => !a.used)) differences.push(`Unexpected ledger allocation returned by Tally: ${extra.ledgerName}.`);
 }
 
 export function purchaseVoucherReadbackComparison(voucher, payload, options = {}, helpers) {
   const { normalizeTallyDate, isSameTallyText } = helpers;
   const differences = [];
-  let normalizedAllocations;
+  let allocs;
   try {
-    normalizedAllocations = normalizePurchaseAllocations(payload);
+    allocs = normalizePurchaseAllocations(payload);
   } catch {
-    normalizedAllocations = {
+    allocs = {
       items: Array.isArray(payload?.items) ? payload.items : [],
       charges: Array.isArray(payload?.charges) ? payload.charges.filter((e) => e?.name && Number(e?.amount) !== 0) : [],
       withholdings: Array.isArray(payload?.withholdings) ? payload.withholdings.filter((e) => e?.name && Number(e?.amount) !== 0) : [],
       roundOff: payload?.ledgers?.roundOff?.name && Number(payload?.ledgers?.roundOff?.amount) !== 0 ? payload.ledgers.roundOff : null,
     };
   }
-
-  const expectedItems = normalizedAllocations.items;
-  const actualItems = Array.isArray(voucher?.inventoryEntries) ? voucher.inventoryEntries : [];
   const expectedPayable = Number(payload?.finalPayableAmount);
-  const partyEntries = (voucher?.ledgerEntries || []).filter(
-    (entry) => normalizeLoose(entry.ledgerName) === normalizeLoose(payload?.supplierLedgerName)
-  );
-  const partyEntry = partyEntries[0];
-  const closeMoney = (left, right) => Number.isFinite(left) && Number.isFinite(right) && Math.abs(left - right) <= 0.01;
+  compareItems(allocs.items, Array.isArray(voucher?.inventoryEntries) ? voucher.inventoryEntries : [], differences);
+  compareLedgers(voucher, payload, allocs, expectedPayable, differences);
 
-  if (expectedItems.length !== actualItems.length) {
-    differences.push(`Expected ${expectedItems.length} item line(s), Tally returned ${actualItems.length}.`);
-  }
+  if (!options.ignoreVoucherDate && normalizeTallyDate(voucher?.date) !== normalizeTallyDate(payload?.voucherDate)) differences.push("Tally voucher date differs.");
+  if (normalizeTallyDate(voucher?.referenceDate) !== normalizeTallyDate(payload?.supplierInvoiceDate)) differences.push("Supplier invoice date differs.");
+  if (normalizeLoose(voucher?.reference) !== normalizeLoose(payload?.supplierInvoiceNumber)) differences.push("Supplier invoice reference differs.");
 
-  // Score-based 1-to-1 item matching so duplicate stock items with different qty/rate/godown never mis-pair.
-  const availableActualItems = actualItems.map((actual, index) => ({ actual, index, used: false }));
-  const scoreItemMatch = (actual, expected) => {
-    let score = 0;
-    if (normalizeLoose(actual.stockItemName) === normalizeLoose(expected.stockItemName)) score += 10;
-    if (normalizeLoose(actual.purchaseLedgerName) === normalizeLoose(expected.purchaseLedgerName)) score += 6;
-    if (normalizeHsn8(actual.hsn) === normalizeHsn8(expected.hsn)) score += 4;
-    if (closeMoney(Number(actual.amount || 0), Number(expected.taxableAmount))) score += 5;
-    const aq = parseTallyQuantityString(actual.quantity);
-    if (closeMoney(aq.value, Number(expected.quantity))) score += 3;
-    const ar = parseTallyRateString(actual.rate);
-    if (closeMoney(ar.value, Number(expected.rate))) score += 2;
-    const expectedGodown = String(expected.godownName || "").trim();
-    if (expectedGodown && normalizeLoose(actual.godownName) === normalizeLoose(expectedGodown)) score += 2;
-    return score;
-  };
-
-  expectedItems.forEach((expected, index) => {
-    const candidates = availableActualItems.filter((c) => !c.used);
-    if (candidates.length === 0) return;
-    candidates.sort((a, b) => scoreItemMatch(b.actual, expected) - scoreItemMatch(a.actual, expected));
-    const matched = candidates[0];
-    const actual = matched.actual;
-    matched.used = true;
-
-    if (normalizeLoose(actual.stockItemName) !== normalizeLoose(expected.stockItemName)) {
-      differences.push(`Line ${index + 1} stock item differs.`);
-    }
-    if (normalizeHsn8(actual.hsn) !== normalizeHsn8(expected.hsn)) {
-      differences.push(`Line ${index + 1} HSN differs.`);
-    }
-    const expectedAmount = Number(expected.taxableAmount);
-    if (Number.isFinite(expectedAmount) && Math.abs(Number(actual.amount || 0) - expectedAmount) > 0.01) {
-      differences.push(`Line ${index + 1} taxable amount differs.`);
-    }
-    if (normalizeLoose(actual.purchaseLedgerName) !== normalizeLoose(expected.purchaseLedgerName)) {
-      differences.push(`Line ${index + 1} purchase ledger differs.`);
-    }
-    const actualQuantity = parseTallyQuantityString(actual.quantity);
-    const shown = (value) => String(value ?? "").trim() || "nothing";
-    if (!closeMoney(actualQuantity.value, Number(expected.quantity))) {
-      differences.push(`Line ${index + 1} quantity differs (Tally: ${shown(actual.quantity)}, approved: ${shown(expected.quantity)} ${shown(expected.unit)}).`);
-    }
-    if (actualQuantity.unit && actualQuantity.unit !== normalizeUnitToken(expected.unit)) {
-      differences.push(`Line ${index + 1} unit differs (Tally: ${shown(actual.quantity)}, approved: ${shown(expected.unit)}).`);
-    }
-    const actualRate = parseTallyRateString(actual.rate);
-    if (!closeMoney(actualRate.value, Number(expected.rate))) {
-      differences.push(`Line ${index + 1} rate differs (Tally: ${shown(actual.rate)}, approved: ${shown(expected.rate)}/${shown(expected.unit)}).`);
-    }
-    if (actualRate.unit && actualRate.unit !== normalizeUnitToken(expected.unit)) {
-      differences.push(`Line ${index + 1} rate unit differs (Tally: ${shown(actual.rate)}, approved: ${shown(expected.unit)}).`);
-    }
-    const expectedGodownName = String(expected.godownName || "").trim();
-    const expectedBatchName = String(expected.batchName || "").trim();
-    if (expectedGodownName && normalizeLoose(actual.godownName) !== normalizeLoose(expectedGodownName)) {
-      differences.push(`Line ${index + 1} godown differs.`);
-    }
-    if (expectedBatchName && normalizeLoose(actual.batchName) !== normalizeLoose(expectedBatchName)) {
-      differences.push(`Line ${index + 1} batch differs.`);
-    }
-    if (Number(actual.signedAmount) >= 0) differences.push(`Line ${index + 1} accounting direction differs.`);
-  });
-
-  if (!partyEntry) {
-    differences.push("Supplier ledger allocation was not returned by Tally.");
-  } else if (partyEntries.length !== 1) {
-    differences.push(`Expected one supplier ledger allocation, Tally returned ${partyEntries.length}.`);
-  } else if (Number.isFinite(expectedPayable) && Math.abs(Math.abs(Number(partyEntry.amount || 0)) - expectedPayable) > 0.01) {
-    differences.push("Final supplier payable differs.");
-  }
-
-  // Combine expected non-party ledger rows by ledger name + side so Tally's row collapsing never causes false mismatches.
-  const expectedByLedgerAndSide = new Map();
-  const addExpectedLedger = (name, signedAmount, role) => {
-    const trimmed = String(name || "").trim();
-    if (!trimmed || !Number.isFinite(signedAmount) || Math.abs(signedAmount) < 0.005) return;
-    const side = signedAmount < 0 ? "dr" : "cr";
-    const key = `${normalizeLoose(trimmed)}:${side}`;
-    const existing = expectedByLedgerAndSide.get(key) || { name: trimmed, signedAmount: 0, role };
-    existing.signedAmount = Math.round((existing.signedAmount + signedAmount) * 100) / 100;
-    expectedByLedgerAndSide.set(key, existing);
-  };
-
-  for (const item of expectedItems) {
-    addExpectedLedger(item?.purchaseLedgerName, -Math.abs(Number(item?.taxableAmount) || 0), "purchase ledger");
-  }
-  for (const charge of normalizedAllocations.charges) {
-    const signed = charge.signedTallyPaise !== undefined ? charge.signedTallyPaise / 100 : -Number(charge.amount);
-    addExpectedLedger(charge.name, signed, charge.kind || "allocation");
-  }
-  for (const deduction of normalizedAllocations.withholdings) {
-    const signed = deduction.signedTallyPaise !== undefined ? deduction.signedTallyPaise / 100 : Math.abs(Number(deduction.amount));
-    addExpectedLedger(deduction.name, signed, deduction.kind || "withholding");
-  }
-  if (normalizedAllocations.roundOff) {
-    const r = normalizedAllocations.roundOff;
-    const signed = r.signedTallyPaise !== undefined
-      ? r.signedTallyPaise / 100
-      : (Number(r.amount) > 0 ? -Math.abs(Number(r.amount)) : Math.abs(Number(r.amount)));
-    addExpectedLedger(r.name, signed, "round_off");
-  }
-
-  const expectedSignedLedgerRows = [
-    ...(payload?.supplierLedgerName && Number.isFinite(expectedPayable)
-      ? [{ name: payload.supplierLedgerName, signedAmount: expectedPayable, role: "supplier", combinable: false }]
-      : []),
-    ...Array.from(expectedByLedgerAndSide.values()).map((entry) => ({ ...entry, combinable: true })),
-  ];
-
-  const actualLedgerRows = (voucher?.ledgerEntries || []).map((entry, index) => ({ ...entry, index, used: false }));
-  for (const expected of expectedSignedLedgerRows) {
-    const actual = actualLedgerRows.find(
-      (entry) =>
-        !entry.used &&
-        normalizeLoose(entry.ledgerName) === normalizeLoose(expected.name) &&
-        closeMoney(Number(entry.amount), expected.signedAmount)
-    );
-    if (actual) {
-      actual.used = true;
-      continue;
-    }
-    const sameLedgerRows = expected.combinable
-      ? actualLedgerRows.filter(
-          (entry) =>
-            !entry.used &&
-            normalizeLoose(entry.ledgerName) === normalizeLoose(expected.name) &&
-            Math.sign(Number(entry.amount)) === Math.sign(expected.signedAmount)
-        )
-      : [];
-    const splitTotal = sameLedgerRows.reduce((total, entry) => total + Number(entry.amount), 0);
-    if (sameLedgerRows.length > 0 && closeMoney(splitTotal, expected.signedAmount)) {
-      sameLedgerRows.forEach((entry) => { entry.used = true; });
-    } else {
-      differences.push(`${expected.name} ${expected.role} amount or accounting direction differs.`);
-    }
-  }
-
-  for (const unexpected of actualLedgerRows.filter((entry) => !entry.used)) {
-    differences.push(`Unexpected ledger allocation returned by Tally: ${unexpected.ledgerName}.`);
-  }
-
-  if (!options.ignoreVoucherDate && normalizeTallyDate(voucher?.date) !== normalizeTallyDate(payload?.voucherDate)) {
-    differences.push("Tally voucher date differs.");
-  }
-  if (normalizeTallyDate(voucher?.referenceDate) !== normalizeTallyDate(payload?.supplierInvoiceDate)) {
-    differences.push("Supplier invoice date differs.");
-  }
-  if (normalizeLoose(voucher?.reference) !== normalizeLoose(payload?.supplierInvoiceNumber)) {
-    differences.push("Supplier invoice reference differs.");
-  }
-
-  const supplierBillAllocation = (voucher?.billAllocations || []).find(
-    (allocation) => normalizeLoose(allocation.referenceName) === normalizeLoose(payload?.supplierInvoiceNumber)
-  );
-  if (!supplierBillAllocation) {
+  const billAlloc = (voucher?.billAllocations || []).find((a) => normalizeLoose(a.referenceName) === normalizeLoose(payload?.supplierInvoiceNumber));
+  if (!billAlloc) {
     differences.push("Supplier invoice bill reference was not returned by Tally.");
   } else {
-    if (normalizeLoose(supplierBillAllocation.billType) !== normalizeLoose("New Ref")) {
-      differences.push("Supplier invoice bill reference type differs from New Ref.");
-    }
-    if (
-      !options.ignoreBillDate &&
-      supplierBillAllocation.billDate &&
-      normalizeTallyDate(supplierBillAllocation.billDate) !== normalizeTallyDate(payload?.voucherDate)
-    ) {
+    if (normalizeLoose(billAlloc.billType) !== "new ref") differences.push("Supplier invoice bill reference type differs from New Ref.");
+    if (!options.ignoreBillDate && billAlloc.billDate && normalizeTallyDate(billAlloc.billDate) !== normalizeTallyDate(payload?.voucherDate)) {
       differences.push("Supplier outstanding bill date differs from the Tally voucher date.");
     }
-    if (Number.isFinite(expectedPayable) && Math.abs(Number(supplierBillAllocation.amount || 0) - expectedPayable) > 0.01) {
-      differences.push("Supplier outstanding bill amount differs.");
-    }
+    if (Number.isFinite(expectedPayable) && !closeMoney(Number(billAlloc.amount || 0), expectedPayable)) differences.push("Supplier outstanding bill amount differs.");
   }
 
-  // Only check e-way bill when it met the XML writer's emission criteria, and normalize digits identically.
   if (isEmittablePurchaseEwayBill(payload?.ewayBill)) {
-    const expected = payload.ewayBill;
-    const expectedDigits = String(expected.number).replace(/\D/g, "");
-    const bill = voucher?.ewayBills?.find((entry) => String(entry.number || "").replace(/\D/g, "") === expectedDigits);
+    const exp = payload.ewayBill;
+    const digits = String(exp.number).replace(/\D/g, "");
+    const bill = voucher?.ewayBills?.find((e) => String(e.number || "").replace(/\D/g, "") === digits);
     if (!bill) {
       differences.push("Supplier e-way bill number was not returned by Tally.");
     } else {
-      if (normalizeTallyDate(bill.date) !== normalizeTallyDate(expected.date)) {
-        differences.push("Supplier e-way bill date differs.");
-      }
-      for (const [key, label] of [
-        ["vehicleNumber", "vehicle"],
-        ["transporterName", "transporter"],
-        ["transportDocumentNumber", "transport document number"],
-      ]) {
-        if (expected[key] && !bill.transport?.some((row) => isSameTallyText(row[key], expected[key]))) {
-          differences.push(`Supplier e-way bill ${label} differs.`);
-        }
+      if (normalizeTallyDate(bill.date) !== normalizeTallyDate(exp.date)) differences.push("Supplier e-way bill date differs.");
+      for (const [k, label] of [["vehicleNumber", "vehicle"], ["transporterName", "transporter"], ["transportDocumentNumber", "transport document number"]]) {
+        if (exp[k] && !bill.transport?.some((r) => isSameTallyText(r[k], exp[k]))) differences.push(`Supplier e-way bill ${label} differs.`);
       }
     }
   }
 
   if (payload?.sourceDocumentPath && !options.ignoreSourceDocumentIdentity) {
-    const expectedDocument = {
-      path: String(payload.sourceDocumentPath).trim(),
-      name: String(payload.sourceDocumentName || "").trim(),
-      sha256: String(payload.sourceDocumentSha256 || "").trim().toUpperCase(),
-      id: String(payload.sourceDocumentId || "").trim(),
-    };
-    const actualDocument = {
-      path: String(voucher?.sourceDocumentPath || "").trim(),
-      name: String(voucher?.sourceDocumentName || "").trim(),
-      sha256: String(voucher?.sourceDocumentSha256 || "").trim().toUpperCase(),
-      id: String(voucher?.sourceDocumentId || "").trim(),
-    };
+    const expDoc = { path: String(payload.sourceDocumentPath).trim(), name: String(payload.sourceDocumentName || "").trim(), sha256: String(payload.sourceDocumentSha256 || "").trim().toUpperCase(), id: String(payload.sourceDocumentId || "").trim() };
+    const actDoc = { path: String(voucher?.sourceDocumentPath || "").trim(), name: String(voucher?.sourceDocumentName || "").trim(), sha256: String(voucher?.sourceDocumentSha256 || "").trim().toUpperCase(), id: String(voucher?.sourceDocumentId || "").trim() };
     const addOnPath = String(voucher?.linkDocumentPath || "").trim();
-    const sharedFolderConfigured = Boolean(String(payload?.sourceDocumentFolder || "").trim());
-    const kalikaFieldsAbsent = !actualDocument.path && !actualDocument.name && !actualDocument.sha256 && !actualDocument.id;
-
-    if (kalikaFieldsAbsent && !addOnPath && !sharedFolderConfigured) {
-      // Neither Kalika TDL nor shared-folder Attach Documents is active; nothing to verify in Tally.
-    } else if (kalikaFieldsAbsent && !addOnPath && sharedFolderConfigured) {
+    const sharedFolder = Boolean(String(payload?.sourceDocumentFolder || "").trim());
+    const kalikaAbsent = !actDoc.path && !actDoc.name && !actDoc.sha256 && !actDoc.id;
+    if (kalikaAbsent && !addOnPath && sharedFolder) {
       differences.push("Original invoice PDF path was not attached to the Tally voucher.");
-    } else if (!actualDocument.path && addOnPath) {
-      if (addOnPath.toLowerCase() !== expectedDocument.path.toLowerCase()) {
-        differences.push("Original invoice PDF path was not attached to the Tally voucher.");
-      }
-    } else {
-      if (!actualDocument.path || actualDocument.path.toLowerCase() !== expectedDocument.path.toLowerCase()) {
-        differences.push("Original invoice PDF path was not attached to the Tally voucher.");
-      }
-      if (!actualDocument.name || actualDocument.name !== expectedDocument.name) {
-        differences.push("Original invoice PDF name differs.");
-      }
-      if (!actualDocument.sha256 || actualDocument.sha256 !== expectedDocument.sha256) {
-        differences.push("Original invoice PDF checksum differs.");
-      }
-      if (!actualDocument.id || actualDocument.id !== expectedDocument.id) {
-        differences.push("Original invoice document identity differs.");
-      }
+    } else if (!actDoc.path && addOnPath) {
+      if (addOnPath.toLowerCase() !== expDoc.path.toLowerCase()) differences.push("Original invoice PDF path was not attached to the Tally voucher.");
+    } else if (!kalikaAbsent) {
+      if (!actDoc.path || actDoc.path.toLowerCase() !== expDoc.path.toLowerCase()) differences.push("Original invoice PDF path was not attached to the Tally voucher.");
+      if (!actDoc.name || actDoc.name !== expDoc.name) differences.push("Original invoice PDF name differs.");
+      if (!actDoc.sha256 || actDoc.sha256 !== expDoc.sha256) differences.push("Original invoice PDF checksum differs.");
+      if (!actDoc.id || actDoc.id !== expDoc.id) differences.push("Original invoice document identity differs.");
     }
   }
 
-  const vehicleInNarration = payload?.vehicleNumber &&
-    String(voucher?.narration || "").replace(/[^a-z0-9]/gi, "").toLowerCase().includes(
-      String(payload.vehicleNumber).replace(/[^a-z0-9]/gi, "").toLowerCase()
-    );
-  if (
-    payload?.vehicleNumber &&
-    !vehicleInNarration &&
-    normalizeLoose(voucher?.vehicleNumber) !== normalizeLoose(payload.vehicleNumber)
-  ) {
+  const cleanAlnum = (s) => String(s || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const vehicleInNarration = payload?.vehicleNumber && cleanAlnum(voucher?.narration).includes(cleanAlnum(payload.vehicleNumber));
+  if (payload?.vehicleNumber && !vehicleInNarration && normalizeLoose(voucher?.vehicleNumber) !== normalizeLoose(payload.vehicleNumber)) {
     differences.push("Vehicle number was not preserved on the Tally voucher.");
   }
-
   return differences;
 }
 
 export function existingPurchaseVoucherAttachmentDifferences(voucher, payload, helpers) {
-  return purchaseVoucherReadbackComparison(
-    voucher,
-    payload,
-    { ignoreVoucherDate: true, ignoreBillDate: true },
-    helpers
-  );
+  return purchaseVoucherReadbackComparison(voucher, payload, { ignoreVoucherDate: true, ignoreBillDate: true }, helpers);
 }
 
+const SUMMARY_FIELDS = "Date,VoucherTypeName,VoucherNumber,Reference,PartyLedgerName,MasterID,GUID,IsCancelled,IsOptional";
 const DETAILED_PURCHASE_FETCH_FIELDS = [
   "Date", "EffectiveDate", "ReferenceDate", "VoucherTypeName", "VoucherNumber", "Reference",
   "PartyLedgerName", "MasterID", "AlterID", "GUID", "Narration", "IsCancelled", "IsOptional",
@@ -380,35 +223,29 @@ const DETAILED_PURCHASE_FETCH_FIELDS = [
   "EWayBillDetails.BillNumber", "EWayBillDetails.BillDate", "EWayBillDetails.TransportDetails.*",
 ].join(",");
 
+const isActivePurchase = (v) =>
+  /purchase/i.test(String(v.voucherType || "")) &&
+  !/^yes$/i.test(String(v.isCancelled || "")) &&
+  !/^yes$/i.test(String(v.isOptional || ""));
+
 export async function findPurchaseVouchersBySupplierLedger(tallyUrl, {
   companyName, supplierLedgerName, supplierInvoiceNumber, dateFrom, dateTo,
-  exportCollection, tallyFormulaString, buildRequestedLedgerFormula, parseVoucherCollection,
-  normalizeTallyDate, readTimeoutMs,
+  exportCollection, tallyFormulaString, buildRequestedLedgerFormula, parseVoucherCollection, normalizeTallyDate, readTimeoutMs,
 }) {
   const filterName = "KalikaPurchaseLedgerReference";
   const xml = await exportCollection(tallyUrl, {
-    collectionName: "Autodealer Purchase Ledger Identity",
-    tallyType: "Vouchers : Ledger",
-    childOf: tallyFormulaString(supplierLedgerName),
-    fetchFields: "Date,VoucherTypeName,VoucherNumber,Reference,PartyLedgerName,MasterID,GUID,IsCancelled,IsOptional",
-    companyName,
-    dateFrom,
-    dateTo,
+    collectionName: "Autodealer Purchase Ledger Identity", tallyType: "Vouchers : Ledger",
+    childOf: tallyFormulaString(supplierLedgerName), fetchFields: SUMMARY_FIELDS,
+    companyName, dateFrom, dateTo,
     formulae: [{ name: filterName, formula: buildRequestedLedgerFormula([supplierInvoiceNumber], ["$Reference"]) }],
-    filterNames: [filterName],
-    timeoutMs: readTimeoutMs,
+    filterNames: [filterName], timeoutMs: readTimeoutMs,
   });
-  if (!/<\/ENVELOPE\s*>/i.test(String(xml || ""))) {
-    throw new Error("Tally did not return a complete supplier voucher list.");
-  }
-  return parseVoucherCollection(xml).filter((voucher) => {
-    const date = normalizeTallyDate(voucher.date);
-    return /purchase/i.test(String(voucher.voucherType || "")) &&
-      !/^yes$/i.test(String(voucher.isCancelled || "")) &&
-      !/^yes$/i.test(String(voucher.isOptional || "")) &&
-      (!date || (date >= dateFrom && date <= dateTo)) &&
-      normalizeLoose(voucher.reference) === normalizeLoose(supplierInvoiceNumber) &&
-      normalizeLoose(voucher.partyLedgerName) === normalizeLoose(supplierLedgerName);
+  if (!/<\/ENVELOPE\s*>/i.test(String(xml || ""))) throw new Error("Tally did not return a complete supplier voucher list.");
+  return parseVoucherCollection(xml).filter((v) => {
+    const date = normalizeTallyDate(v.date);
+    return isActivePurchase(v) && (!date || (date >= dateFrom && date <= dateTo)) &&
+      normalizeLoose(v.reference) === normalizeLoose(supplierInvoiceNumber) &&
+      normalizeLoose(v.partyLedgerName) === normalizeLoose(supplierLedgerName);
   });
 }
 
@@ -423,7 +260,6 @@ export async function verifyPurchaseVoucherInTally(config, payload = {}, options
   const voucherDate = payload?.voucherDate || payload?.supplierInvoiceDate;
   const supplierInvoiceNumber = String(payload?.supplierInvoiceNumber || "").trim();
   const supplierLedgerName = String(payload?.supplierLedgerName || "").trim();
-
   if (!companyName || !voucherDate || !supplierInvoiceNumber || !supplierLedgerName) {
     throw new Error("Purchase voucher verification requires company, date, invoice number, and supplier ledger.");
   }
@@ -432,7 +268,7 @@ export async function verifyPurchaseVoucherInTally(config, payload = {}, options
     ? purchaseDuplicateSearchRange(voucherDate, localIsoDate(), { normalizeTallyDate })
     : { dateFrom: voucherDate, dateTo: voucherDate };
   const preferredMasterId = String(options.preferredMasterId || "").trim();
-  const hasPreferredMasterId = /^\d+$/.test(preferredMasterId);
+  const hasPreferred = /^\d+$/.test(preferredMasterId);
   const identityFormulae = [
     { name: "KalikaPurchaseInvoiceReference", formula: buildRequestedLedgerFormula([supplierInvoiceNumber], ["$Reference"]) },
     { name: "KalikaPurchaseSupplier", formula: buildRequestedLedgerFormula([supplierLedgerName], ["$PartyLedgerName"]) },
@@ -440,48 +276,31 @@ export async function verifyPurchaseVoucherInTally(config, payload = {}, options
   const exportCollection = dependencies.exportCollection || exportTallyCollection;
 
   const exportCandidates = async (dateFrom, dateTo, detailed, masterIdOverride = null) => {
-    const targetMasterId = masterIdOverride || (hasPreferredMasterId ? preferredMasterId : null);
-    const formulae = targetMasterId
-      ? [{ name: "KalikaPurchaseMasterId", formula: `$MasterID = ${targetMasterId}` }]
-      : identityFormulae;
+    const targetId = masterIdOverride || (hasPreferred ? preferredMasterId : null);
+    const formulae = targetId ? [{ name: "KalikaPurchaseMasterId", formula: `$MasterID = ${targetId}` }] : identityFormulae;
     const xml = await exportCollection(tallyUrl, {
       collectionName: detailed ? "Autodealer Purchase Voucher Verification" : "Autodealer Purchase Voucher Identity",
-      tallyType: "Voucher",
-      fetchFields: detailed
-        ? DETAILED_PURCHASE_FETCH_FIELDS
-        : "Date,VoucherTypeName,VoucherNumber,Reference,PartyLedgerName,MasterID,GUID,IsCancelled,IsOptional",
-      companyName,
-      dateFrom,
-      dateTo,
-      formulae,
-      filterNames: formulae.map((entry) => entry.name),
-      timeoutMs: readTimeoutMs,
+      tallyType: "Voucher", fetchFields: detailed ? DETAILED_PURCHASE_FETCH_FIELDS : SUMMARY_FIELDS,
+      companyName, dateFrom, dateTo, formulae, filterNames: formulae.map((e) => e.name), timeoutMs: readTimeoutMs,
     });
-    return parseVoucherCollection(xml).filter((voucher) => {
-      if (!/purchase/i.test(String(voucher.voucherType || ""))) return false;
-      if (/^yes$/i.test(String(voucher.isCancelled || ""))) return false;
-      if (/^yes$/i.test(String(voucher.isOptional || ""))) return false;
-      if (targetMasterId) {
-        return String(voucher.masterId || "").trim() === String(targetMasterId).trim();
-      }
-      return normalizeLoose(voucher.reference) === normalizeLoose(supplierInvoiceNumber) &&
-        normalizeLoose(voucher.partyLedgerName) === normalizeLoose(supplierLedgerName);
+    return parseVoucherCollection(xml).filter((v) => {
+      if (!isActivePurchase(v)) return false;
+      if (targetId) return String(v.masterId || "").trim() === String(targetId).trim();
+      return normalizeLoose(v.reference) === normalizeLoose(supplierInvoiceNumber) && normalizeLoose(v.partyLedgerName) === normalizeLoose(supplierLedgerName);
     });
   };
 
   let candidates = [];
   if (options.searchFinancialYear) {
     let ledgerScoped = null;
-    if (!hasPreferredMasterId) {
+    if (!hasPreferred) {
       try {
         ledgerScoped = await findPurchaseVouchersBySupplierLedger(tallyUrl, {
-          companyName, supplierLedgerName, supplierInvoiceNumber,
-          dateFrom: searchRange.dateFrom, dateTo: searchRange.dateTo,
-          exportCollection, tallyFormulaString, buildRequestedLedgerFormula,
-          parseVoucherCollection, normalizeTallyDate, readTimeoutMs,
+          companyName, supplierLedgerName, supplierInvoiceNumber, dateFrom: searchRange.dateFrom, dateTo: searchRange.dateTo,
+          exportCollection, tallyFormulaString, buildRequestedLedgerFormula, parseVoucherCollection, normalizeTallyDate, readTimeoutMs,
         });
-      } catch (error) {
-        console.warn(`Supplier-scoped purchase lookup failed; scanning the year instead: ${error instanceof Error ? error.message : error}`);
+      } catch (err) {
+        console.warn(`Supplier-scoped purchase lookup failed; scanning the year instead: ${err instanceof Error ? err.message : err}`);
       }
     }
     if (ledgerScoped) {
@@ -495,35 +314,26 @@ export async function verifyPurchaseVoucherInTally(config, payload = {}, options
     }
     if (candidates.length === 1) {
       const candidateDate = normalizeTallyDate(candidates[0].date) || voucherDate;
-      const foundMasterId = /^\d+$/.test(String(candidates[0].masterId || "").trim())
-        ? String(candidates[0].masterId).trim()
-        : null;
-      candidates = await exportCandidates(candidateDate, candidateDate, true, foundMasterId);
+      const foundId = /^\d+$/.test(String(candidates[0].masterId || "").trim()) ? String(candidates[0].masterId).trim() : null;
+      candidates = await exportCandidates(candidateDate, candidateDate, true, foundId);
     }
   } else {
     candidates = await exportCandidates(searchRange.dateFrom, searchRange.dateTo, true);
   }
 
-  if (candidates.length === 0) {
+  if (candidates.length !== 1) {
     return {
       success: true,
-      result: { verificationStatus: "missing", supplierInvoiceNumber, supplierLedgerName, candidates: [] },
-    };
-  }
-  if (candidates.length > 1) {
-    return {
-      success: true,
-      result: { verificationStatus: "ambiguous", supplierInvoiceNumber, supplierLedgerName, candidates: candidates.slice(0, 10) },
+      result: {
+        verificationStatus: candidates.length === 0 ? "missing" : "ambiguous",
+        supplierInvoiceNumber, supplierLedgerName,
+        candidates: candidates.length === 0 ? [] : candidates.slice(0, 10),
+      },
     };
   }
 
   const voucher = candidates[0];
-  const differences = purchaseVoucherReadbackComparison(
-    voucher,
-    payload,
-    options.comparisonOptions,
-    { normalizeTallyDate, isSameTallyText }
-  );
+  const differences = purchaseVoucherReadbackComparison(voucher, payload, options.comparisonOptions, { normalizeTallyDate, isSameTallyText });
   return {
     success: true,
     result: {
@@ -534,9 +344,7 @@ export async function verifyPurchaseVoucherInTally(config, payload = {}, options
       voucherNumber: voucher.voucherNumber || null,
       guid: voucher.guid || null,
       voucherDate: normalizeTallyDate(voucher.date),
-      supplierInvoiceNumber,
-      supplierLedgerName,
-      voucher,
+      supplierInvoiceNumber, supplierLedgerName, voucher,
     },
   };
 }

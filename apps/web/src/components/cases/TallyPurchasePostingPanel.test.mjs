@@ -5,27 +5,35 @@ import vm from "node:vm";
 import ts from "typescript";
 import { canAccess } from "../../../../../packages/shared/src/lib/access.ts";
 
-// Exercise the real catalogue-loading and persistence logic from the controller hook.
-const source = await readFile(new URL("./purchase-posting/usePurchasePostingController.ts", import.meta.url), "utf8");
-const ast = ts.createSourceFile("controller.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+// Exercise the real catalogue-loading and persistence logic from the extracted hooks.
+const controllerSource = await readFile(new URL("./purchase-posting/usePurchasePostingController.ts", import.meta.url), "utf8");
+const catalogueSource = await readFile(new URL("./purchase-posting/usePurchaseCatalogue.ts", import.meta.url), "utf8");
+const controllerAst = ts.createSourceFile("controller.ts", controllerSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+const catalogueAst = ts.createSourceFile("catalogue.ts", catalogueSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 let effect, suggestionEffect, persistReview;
 const expressions = {};
-function visit(node) {
-  if (ts.isFunctionDeclaration(node) && node.name?.text === "persistReview") persistReview = node.getText(ast);
-  if (ts.isCallExpression(node) && node.expression.getText(ast) === "useEffect" && node.arguments[0]?.getText(ast).includes('operation: "ledger_suggestions"')) {
-    suggestionEffect = node.arguments[0].getText(ast);
+function visitController(node) {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "persistReview") persistReview = node.getText(controllerAst);
+  if (ts.isVariableDeclaration(node) && ["locked", "canApprove", "canOpenConfirmation"].includes(node.name.getText(controllerAst))) {
+    expressions[node.name.getText(controllerAst)] = node.initializer.getText(controllerAst);
   }
-  if (ts.isCallExpression(node) && node.expression.getText(ast) === "useEffect" && node.arguments[0]?.getText(ast).includes("automaticLiveRefreshRef.current === caseId")) {
-    effect = node.arguments[0].getText(ast);
-  }
-  if (ts.isVariableDeclaration(node) && ["locked", "canApprove", "canOpenConfirmation"].includes(node.name.getText(ast))) {
-    expressions[node.name.getText(ast)] = node.initializer.getText(ast);
-  }
-  ts.forEachChild(node, visit);
+  ts.forEachChild(node, visitController);
 }
-visit(ast);
+function visitCatalogue(node) {
+  if (ts.isCallExpression(node) && node.expression.getText(catalogueAst) === "useEffect" && node.arguments[0]?.getText(catalogueAst).includes('operation: "ledger_suggestions"')) {
+    suggestionEffect = node.arguments[0].getText(catalogueAst);
+  }
+  if (ts.isCallExpression(node) && node.expression.getText(catalogueAst) === "useEffect" && node.arguments[0]?.getText(catalogueAst).includes("automaticLiveRefreshRef.current === caseId")) {
+    effect = node.arguments[0].getText(catalogueAst);
+  }
+  ts.forEachChild(node, visitCatalogue);
+}
+visitController(controllerAst);
+visitCatalogue(catalogueAst);
 assert(effect, "Catalogue effect must exist.");
-const code = ts.transpileModule(`exports.run = ${effect}`, {
+const helperDefs = `const CATALOGUE_PAYLOAD = { moduleName: "purchase", persist: false, requestedMasterTypes: ["ledger", "group", "stock_item", "unit", "gst_ledger", "tax_ledger"], includeInventoryLocations: true };
+const servedFromCache = (liveMasters) => liveMasters?.validation?.mode === "incremental_alter_id" || liveMasters?.cache?.source === "encrypted_local_agent_incremental";`;
+const code = ts.transpileModule(`${helperDefs}\nexports.run = ${effect}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 

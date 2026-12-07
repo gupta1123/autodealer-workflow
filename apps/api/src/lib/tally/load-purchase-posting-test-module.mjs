@@ -41,13 +41,42 @@ export function loadSharedPurchaseVoucherUrl() {
 }
 
 export async function loadPurchasePostingModule() {
-  const sharedCalculatorUrl = loadSharedPurchaseVoucherUrl();
+  const sharedUrl = loadSharedPurchaseVoucherUrl();
   const lineItemsUrl = loadTsModule(new URL("../line-items.ts", import.meta.url));
   const commercialFieldsUrl = loadTsModule(new URL("../invoice-commercial-fields.ts", import.meta.url));
-  const postingUrl = loadTsModule(new URL("./purchase-posting.ts", import.meta.url), {
+  const typesUrl = loadTsModule(new URL("./purchase-posting/types.ts", import.meta.url), {
+    "@autodealer/shared/lib/purchase-voucher": sharedUrl,
+  });
+  const candidatesUrl = loadTsModule(new URL("./purchase-posting/candidates.ts", import.meta.url), {
+    "@/lib/line-items": lineItemsUrl,
+    "@autodealer/shared/lib/purchase-voucher": sharedUrl,
+    "./types": typesUrl,
+  });
+  const sourceUrl = loadTsModule(new URL("./purchase-posting/source.ts", import.meta.url), {
     "@/lib/line-items": lineItemsUrl,
     "@/lib/invoice-commercial-fields": commercialFieldsUrl,
-    "@autodealer/shared/lib/purchase-voucher": sharedCalculatorUrl,
+    "@autodealer/shared/lib/purchase-voucher": sharedUrl,
+    "./candidates": candidatesUrl,
+    "./types": typesUrl,
+  });
+  const mastersUrl = loadTsModule(new URL("./purchase-posting/masters.ts", import.meta.url), {
+    "@autodealer/shared/lib/purchase-voucher": sharedUrl,
+    "./source": sourceUrl,
+    "./types": typesUrl,
+  });
+  const validateUrl = loadTsModule(new URL("./purchase-posting/validate.ts", import.meta.url), {
+    "@/lib/line-items": lineItemsUrl,
+    "@autodealer/shared/lib/purchase-voucher": sharedUrl,
+    "./candidates": candidatesUrl,
+    "./masters": mastersUrl,
+    "./source": sourceUrl,
+    "./types": typesUrl,
+  });
+  const postingUrl = loadTsModule(new URL("./purchase-posting.ts", import.meta.url), {
+    "./purchase-posting/types": typesUrl,
+    "./purchase-posting/candidates": candidatesUrl,
+    "./purchase-posting/masters": mastersUrl,
+    "./purchase-posting/validate": validateUrl,
   });
   return { ...await import(postingUrl), ...await import(lineItemsUrl) };
 }
