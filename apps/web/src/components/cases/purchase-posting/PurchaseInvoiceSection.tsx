@@ -82,7 +82,7 @@ export const PurchaseInvoiceSection = memo(function PurchaseInvoiceSection({
             onChange={(v) => ctrl.updateReview("supplierLedgerName", v)}
             options={ctrl.supplierLedgerOptions}
             suggestedNames={[...(ctrl.supplierLedgerMatch?.ledgerName ? [ctrl.supplierLedgerMatch.ledgerName] : []), ...(ctrl.supplierLedgerMatch?.candidateLedgerNames ?? [])]}
-            syncing={!ctrl.liveMastersReady || ctrl.matchingSupplierLedger}
+            syncing={(!ctrl.locked && !ctrl.liveMastersReady) || ctrl.matchingSupplierLedger}
             value={review.supplierLedgerName}
           />
           {gstinMismatch ? (

@@ -381,7 +381,7 @@ export async function loadContext(
     supabase.from("packet_documents").select("id, document_type, source_file_name, source_hint, title, extracted_fields, markdown").eq("case_id", caseId).order("created_at", { ascending: true }),
     supabase.from("packet_case_files").select("id, original_name, storage_bucket, storage_path").eq("case_id", caseId).order("created_at", { ascending: true }),
     supabase.from("tally_connections").select(TALLY_CONNECTION_SELECT).or(connectionPredicate).is("revoked_at", null).not("bridge_token_hash", "is", null).not("installation_id", "is", null).not("paired_at", "is", null).order("updated_at", { ascending: false }).limit(25),
-    supabase.from("purchase_invoice_tally_postings").select("*").eq("case_id", caseId).or(team ? "id.not.is.null" : `owner_user_id.eq.${JSON.stringify(ownerUserId)}`).maybeSingle(),
+    supabase.from("purchase_invoice_tally_postings").select("*").eq("case_id", caseId).or(team ? "id.not.is.null" : casePredicate).maybeSingle(),
   ]);
   if (caseRes.error) throw caseRes.error;
   if (!caseRes.data) throw new Error("CASE_NOT_FOUND");
@@ -454,7 +454,7 @@ export async function loadContext(
     }
   }
 
-  const sourceFile = getSourceFile(documents, files, parseSavedReview(posting?.review_patch)?.selectedInvoiceDocumentId);
+  const sourceFile = getSourceFile(documents, files, parseSavedReview(posting?.review_patch)?.selectedInvoiceDocumentId ?? posting?.invoice_document_id);
   return {
     supabase, caseRow: caseRes.data, documents, files, connections, connection, connectionStatus, liveCompanies,
     selectedCompanyName, postingCompanyId, masters, liveMasterCommandId, liveMasterFetchedAt, liveMasterValidatedAt,
@@ -464,23 +464,30 @@ export async function loadContext(
   };
 }
 
+function withPostedInvoiceSelection(context: LoadedContext, savedReview?: Partial<PurchasePostingReview> | null) {
+  if (savedReview?.selectedInvoiceDocumentId || !context.posting?.invoice_document_id) return savedReview;
+  return { ...(savedReview ?? {}), selectedInvoiceDocumentId: context.posting.invoice_document_id };
+}
+
 function selectedDocument(context: LoadedContext, review?: Partial<PurchasePostingReview> | null) {
+  const effectiveReview = withPostedInvoiceSelection(context, review);
   const invoices = getCanonicalInvoiceDocuments(context.documents);
-  const gstin = context.liveCompanyProfile?.gstin ?? "";
-  const { selectedCandidate } = selectPurchaseInvoice(invoices, getPurchaseInvoiceCandidates(invoices, gstin), gstin, review?.selectedInvoiceDocumentId);
+  const gstin = isPostingLocked(context.posting?.status) ? "" : (context.liveCompanyProfile?.gstin ?? "");
+  const { selectedCandidate } = selectPurchaseInvoice(invoices, getPurchaseInvoiceCandidates(invoices, gstin), gstin, effectiveReview?.selectedInvoiceDocumentId);
   return invoices.find((d) => d.id === selectedCandidate?.documentId);
 }
 
 export function prepareLoadedContext(context: LoadedContext, savedReview: Partial<PurchasePostingReview> | null | undefined, duplicateExists: boolean) {
+  const effectiveReview = withPostedInvoiceSelection(context, savedReview);
   const companyName = context.selectedCompanyName ?? "";
-  const selected = selectedDocument(context, savedReview);
+  const selected = selectedDocument(context, effectiveReview);
   const selectedFile = selected ? getSourceFile(context.documents, context.files, selected.id) : null;
   return preparePurchasePosting({
-    documents: context.documents, masters: context.masters, mappings: context.mappings, savedReview,
+    documents: context.documents, masters: context.masters, mappings: context.mappings, savedReview: effectiveReview,
     caseStatus: context.caseRow.status,
     connectionReady: Boolean(context.connectionStatus?.bridgeConnected && context.connectionStatus?.tallyReachable && context.connectionStatus?.companyLoaded && companyName && normalizeCompanyName(companyName) === normalizeCompanyName(context.connectionStatus?.lastCompanyName ?? "")),
     masterDataReady: Boolean(context.liveMasterCommandId && isMasterSnapshotFresh(context) && hasCompleteMasterSnapshot(context)),
-    companyName, companyGstin: context.liveCompanyProfile?.gstin ?? "",
+    companyName, companyGstin: isPostingLocked(context.posting?.status) ? "" : (context.liveCompanyProfile?.gstin ?? ""),
     sourceDocumentReference: sourceReference(context.caseRow.id, selectedFile),
     duplicateExists, accountingSettings: context.purchaseAccountingSettings,
   });

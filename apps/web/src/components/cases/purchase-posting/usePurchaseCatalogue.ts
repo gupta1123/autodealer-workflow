@@ -125,7 +125,10 @@ export function usePurchaseCatalogue(args: UsePurchaseCatalogueArgs) {
     void (async () => {
       const next = await load(false, null, true);
       if (cancelled) return;
+      const postingStatus = next?.posting?.status ?? "";
+      const isVerificationRequired = postingStatus === "verification_required";
       if (
+        ["approved", "queued", "creating", "created"].includes(postingStatus) ||
         (approval.enabled && !canAccess(approval.snapshot, "purchases.prepare")) ||
         (approval.required && (approval.error || (approval.workflow?.state ?? "draft") !== "draft"))
       ) return;
@@ -206,6 +209,10 @@ export function usePurchaseCatalogue(args: UsePurchaseCatalogueArgs) {
         setNotice(null);
       } catch (refreshError) {
         if (cancelled) return;
+        if (isVerificationRequired) {
+          setNotice(null);
+          return;
+        }
         if (catalogueAttempt < 3 && refreshError instanceof Error && refreshError.message === "The live Tally master read is incomplete or stale.") {
           setNotice("Rechecking Tally catalogue...");
           retry();

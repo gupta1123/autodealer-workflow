@@ -227,7 +227,7 @@ export function usePurchasePostingController({
   const tcsOptions = useWithholdingOptions(rankedLedgerRoles.tcs.options, "tcs", review?.tcsLedgerName);
   const roundOffOptions = rankedLedgerRoles.roundOff.options;
 
-  const masterValidationPending = !catalogue.liveMastersReady || catalogue.refreshingMasters || catalogue.matchingSupplierLedger || catalogue.matchingLineMasters;
+  const masterValidationPending = !locked && (!catalogue.liveMastersReady || catalogue.refreshingMasters || catalogue.matchingSupplierLedger || catalogue.matchingLineMasters);
 
   const correctionBlockers = useMemo(
     () => masterValidationPending || ["created", "verification_required"].includes(payload?.posting?.status ?? "")

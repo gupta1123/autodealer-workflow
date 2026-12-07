@@ -146,7 +146,7 @@ export function TallyPurchasePostingPanel({
         </details>
       )}
 
-      {payload.eligibility.invoiceCandidates.length > 1 ? (
+      {payload.eligibility.invoiceCandidates.length > 1 && !ctrl.locked ? (
         <section className="rounded-xl border border-slate-200 bg-white p-3">
           <div className="mb-2 text-xs font-semibold text-slate-900">Invoice selected for this Purchase voucher</div>
           <div className="flex flex-wrap gap-2">
