@@ -2614,7 +2614,7 @@ function toVoucher(block) {
       number: getTagText(bill, "BILLNUMBER"), date: getTagText(bill, "BILLDATE"),
       transport: extractBlocks(bill, "TRANSPORTDETAILS.LIST").map(entry => ({
         transporterName: getTagText(entry, "TRANSPORTERNAME"),
-        transportDocumentNumber: getTagText(entry, "BILLOFLADINGNO"),
+        transportDocumentNumber: getTagText(entry, "DOCUMENTNUMBER") || getTagText(entry, "BILLOFLADINGNO"),
         vehicleNumber: getTagText(entry, "VEHICLENUMBER"),
       })),
     })),

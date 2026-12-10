@@ -220,7 +220,8 @@ const DETAILED_PURCHASE_FETCH_FIELDS = [
   "AllLedgerEntries.*", "AllLedgerEntries.BillAllocations.Name",
   "AllLedgerEntries.BillAllocations.BillType", "AllLedgerEntries.BillAllocations.BillDate",
   "AllLedgerEntries.BillAllocations.Amount", "AllInventoryEntries.*",
-  "EWayBillDetails.BillNumber", "EWayBillDetails.BillDate", "EWayBillDetails.TransportDetails.*",
+  "EWayBillDetails.BillNumber", "EWayBillDetails.BillDate",
+  "EWayBillDetails.TransportDetails.*", "EWayBillDetails.TransportDetails.DocumentNumber",
 ].join(",");
 
 const isActivePurchase = (v) =>

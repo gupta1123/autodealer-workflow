@@ -149,8 +149,65 @@ test("buildPurchaseVoucherXml escapes special XML chars in RATE unit and guards 
   });
   const xml = buildPurchaseVoucherXml(payload, payload.companyName);
   assert.match(xml, /<RATE>40000\/M&amp;T&lt;1&gt;<\/RATE>/);
+  assert.doesNotMatch(xml, /<DOCUMENTDATE>/);
   assert.doesNotMatch(xml, /<BILLOFLADINGDATE>/);
   assert.match(xml, /<BILLNUMBER>123456789012<\/BILLNUMBER>/);
+});
+
+test("verifyPurchaseVoucherInTally roundtrips TallyPrime e-way DOCUMENTNUMBER inside TRANSPORTDETAILS.LIST", async () => {
+  const payload = basePayload({
+    ewayBill: {
+      number: "292346614722",
+      date: "2026-11-30",
+      transporterName: "M.P. MAHARASHTRA ROADLINES",
+      transportDocumentNumber: "1209",
+      vehicleNumber: "MH18BG2589",
+    },
+  });
+  let capturedFetch = "";
+  const exportCollection = async (_url, opts) => {
+    capturedFetch = opts.fetchFields || "";
+    return `
+      <ENVELOPE><BODY><DATA><COLLECTION>
+        <VOUCHER VCHTYPE="Purchase">
+          <DATE>20261130</DATE><REFERENCEDATE>20261130</REFERENCEDATE><VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>
+          <VOUCHERNUMBER>1558/2026-27/30.11.26</VOUCHERNUMBER>
+          <REFERENCE>1558/2026-27</REFERENCE><PARTYLEDGERNAME>Smelter AB Bros LLP</PARTYLEDGERNAME>
+          <MASTERID>999</MASTERID><GUID>guid-999</GUID><ISCANCELLED>No</ISCANCELLED><ISOPTIONAL>No</ISOPTIONAL>
+          <EWAYBILLDETAILS.LIST>
+            <BILLNUMBER>292346614722</BILLNUMBER><BILLDATE>20261130</BILLDATE>
+            <TRANSPORTDETAILS.LIST>
+              <TRANSPORTERNAME>M.P. MAHARASHTRA ROADLINES</TRANSPORTERNAME>
+              <DOCUMENTNUMBER>1209</DOCUMENTNUMBER>
+              <VEHICLENUMBER>MH18BG2589</VEHICLENUMBER>
+            </TRANSPORTDETAILS.LIST>
+          </EWAYBILLDETAILS.LIST>
+          <ALLLEDGERENTRIES.LIST>
+            <LEDGERNAME>Smelter AB Bros LLP</LEDGERNAME><AMOUNT>118000.00</AMOUNT>
+            <BILLALLOCATIONS.LIST><NAME>1558/2026-27</NAME><BILLTYPE>New Ref</BILLTYPE><BILLDATE>20261130</BILLDATE><AMOUNT>118000.00</AMOUNT></BILLALLOCATIONS.LIST>
+          </ALLLEDGERENTRIES.LIST>
+          <ALLLEDGERENTRIES.LIST><LEDGERNAME>M.S. Scrap Purchase</LEDGERNAME><AMOUNT>-100000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+          <ALLLEDGERENTRIES.LIST><LEDGERNAME>Input ITC CGST 9%</LEDGERNAME><AMOUNT>-9000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+          <ALLLEDGERENTRIES.LIST><LEDGERNAME>Input ITC SGST 9%</LEDGERNAME><AMOUNT>-9000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+          <ALLINVENTORYENTRIES.LIST>
+            <STOCKITEMNAME>M S Scrap &amp; Sponge Iron</STOCKITEMNAME><GSTHSNNAME>72044900</GSTHSNNAME>
+            <BILLEDQTY>2.500 MTS</BILLEDQTY><RATE>40000/MTS</RATE><AMOUNT>-100000.00</AMOUNT>
+            <ACCOUNTINGALLOCATIONS.LIST><LEDGERNAME>M.S. Scrap Purchase</LEDGERNAME><AMOUNT>-100000.00</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>
+          </ALLINVENTORYENTRIES.LIST>
+          <UDF:DOCATTACHDETAIL.LIST><UDF:UDFFORLINKDOCUMENTFILE.LIST><UDF:UDFFORLINKDOCUMENTFILE>Z:\\Purchase\\Smelter 1558.pdf</UDF:UDFFORLINKDOCUMENTFILE></UDF:UDFFORLINKDOCUMENTFILE.LIST></UDF:DOCATTACHDETAIL.LIST>
+        </VOUCHER>
+      </COLLECTION></DATA></BODY></ENVELOPE>
+    `;
+  };
+  const verified = await verifyPurchaseVoucherInTally(
+    { tallyUrl: "http://localhost:9000", companyName: payload.companyName },
+    payload,
+    {},
+    { exportCollection }
+  );
+  assert.match(capturedFetch, /EWayBillDetails\.TransportDetails\.DocumentNumber/);
+  assert.equal(verified.result.verificationStatus, "verified", JSON.stringify(verified.result.differences));
+  assert.equal(verified.result.voucher.ewayBills[0].transport[0].transportDocumentNumber, "1209");
 });
 
 test("parseTallyQuantityString handles Tally alternate and compound unit formats", () => {

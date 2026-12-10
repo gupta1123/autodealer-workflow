@@ -145,8 +145,8 @@ export function buildPurchaseEwayBillXml(ewayBill, { escapeXml, toIsoLikeDate })
     "<TRANSPORTDETAILS.LIST>",
     emitPairs([
       ["TRANSPORTMODE", ewayBill.transportMode], ["TRANSPORTERNAME", ewayBill.transporterName],
-      ["TRANSPORTERID", ewayBill.transporterId], ["BILLOFLADINGDATE", transportDocDate],
-      ["BILLOFLADINGNO", ewayBill.transportDocumentNumber], ["VEHICLENUMBER", ewayBill.vehicleNumber],
+      ["TRANSPORTERID", ewayBill.transporterId], ["DOCUMENTDATE", transportDocDate],
+      ["DOCUMENTNUMBER", ewayBill.transportDocumentNumber], ["VEHICLENUMBER", ewayBill.vehicleNumber],
     ]),
     distance ? `<DISTANCE>${distance}</DISTANCE>` : "",
     "</TRANSPORTDETAILS.LIST></EWAYBILLDETAILS.LIST>",
