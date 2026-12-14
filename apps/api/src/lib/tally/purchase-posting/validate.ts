@@ -45,6 +45,7 @@ import {
   TAX_TOLERANCE_PAISE,
   text,
   TOTAL_TOLERANCE_PAISE,
+  LINE_ROUNDING_TOLERANCE_PAISE,
   type PurchasePostingCalculation,
   type PurchasePostingDocumentInput,
   type PurchasePostingIssue,
@@ -224,9 +225,7 @@ function validateLines(
         blockers.push(issue("LINE_PRECISION_UNSUPPORTED", "Item precision is unsupported", "This quantity and rate cannot be represented safely at paise precision.", "line", line.lineId));
         continue;
       }
-      const printed = source.lines.find((c) => c.lineId === line.lineId && c.printedTonneRateConfirmed);
-      const printedRound = printed && quantityMillis(printed.quantity) === qty && printed.unit === line.unit && printed.rate === line.rate && moneyPaise(printed.taxableAmount) === taxable && Math.abs(calcTaxable - taxable) <= 50;
-      if (!printedRound && Math.abs(calcTaxable - taxable) > TOTAL_TOLERANCE_PAISE) {
+      if (Math.abs(calcTaxable - taxable) > LINE_ROUNDING_TOLERANCE_PAISE) {
         blockers.push(issue("LINE_TAXABLE_MISMATCH", "Line taxable amount does not reconcile", `${line.quantity} × ₹${line.rate} does not equal the taxable amount ₹${line.taxableAmount}.`, "line", line.lineId));
       }
     }

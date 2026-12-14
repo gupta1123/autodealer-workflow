@@ -268,6 +268,15 @@ export type PurchasePostingReviewPatch = Omit<Partial<PurchasePostingReview>, "l
 export const TAX_TOLERANCE_PAISE = 0;
 export const TOTAL_TOLERANCE_PAISE = 0;
 export const MAX_ROUND_OFF_PAISE = 100;
+// Suppliers print the rate rounded to 2 decimals, so quantity x rate can miss the printed
+// taxable amount by a few paise. Up to one rupee is rounding; the printed amount is posted.
+export const LINE_ROUNDING_TOLERANCE_PAISE = 100;
+// The only blockers a reviewer may tick "allow anyway" on. The screen and approval both use this.
+export const OVERRIDABLE_BLOCKER_CODES = new Set([
+  "COMPANY_IDENTITY_REQUIRED", "COMPANY_GSTIN_INVALID", "BUYER_GSTIN_REQUIRED", "SUPPLIER_GSTIN_REQUIRED",
+  "BUYER_COMPANY_GSTIN_MISMATCH", "SUPPLIER_LEDGER_GSTIN_MISMATCH", "HSN_MAPPING_REQUIRED",
+  "STOCK_ITEM_HSN_MISMATCH", "STOCK_ITEM_UNIT_MISMATCH", "SOURCE_DOCUMENT_REQUIRED", "TALLY_MASTERS_STALE",
+]);
 export const DEFAULT_PURCHASE_VALIDATION_POLICY: PurchaseValidationPolicy = {
   companyGstinMissing: "warn",
   companyGstinInvalid: "warn",

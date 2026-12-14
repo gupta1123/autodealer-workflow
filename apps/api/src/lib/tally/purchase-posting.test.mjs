@@ -1407,6 +1407,18 @@ test("line arithmetic and supplier identity block while stock HSN follows warnin
   assert.ok(result.blockers.some((blocker) => blocker.code === "LINE_TAXABLE_MISMATCH"));
 });
 
+test("a supplier's rounded rate passes, a difference above one rupee blocks", () => {
+  const document = invoiceDocument();
+  const initial = prepare(document);
+  const withTaxable = (taxableAmount) => prepare(document, {
+    savedReview: { ...initial.review, lines: initial.review.lines.map((line) => ({ ...line, taxableAmount })) },
+  }).blockers.some((blocker) => blocker.code === "LINE_TAXABLE_MISMATCH");
+  const exact = Number(initial.review.lines[0].taxableAmount);
+  assert.equal(withTaxable((exact + 0.01).toFixed(2)), false);
+  assert.equal(withTaxable((exact + 1).toFixed(2)), false);
+  assert.equal(withTaxable((exact + 1.01).toFixed(2)), true);
+});
+
 test("output GST ledgers cannot be used for a purchase voucher", () => {
   const outputMasters = completeMasters.map((item) => {
     if (item.tally_name === "Input ITC CGST 9%") return { ...item, tally_name: "Output CGST 9%" };

@@ -10,6 +10,8 @@ export type TallyPostingIssue = {
   scope: "case" | "company" | "invoice" | "line" | "tax" | "source";
   lineId?: string;
   requiresAcknowledgement?: boolean;
+  // False when the server refuses an "allow anyway" tick on this blocker.
+  overridable?: boolean;
   policyRule?: string;
   suggestion?: string;
 };

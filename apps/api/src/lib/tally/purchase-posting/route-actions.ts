@@ -20,12 +20,7 @@ import {
   serializeError,
   type LoadedContext,
 } from "./route-context";
-
-const OVERRIDABLE_BLOCKER_CODES = new Set([
-  "COMPANY_IDENTITY_REQUIRED", "COMPANY_GSTIN_INVALID", "BUYER_GSTIN_REQUIRED", "SUPPLIER_GSTIN_REQUIRED",
-  "BUYER_COMPANY_GSTIN_MISMATCH", "SUPPLIER_LEDGER_GSTIN_MISMATCH", "HSN_MAPPING_REQUIRED",
-  "STOCK_ITEM_HSN_MISMATCH", "STOCK_ITEM_UNIT_MISMATCH", "SOURCE_DOCUMENT_REQUIRED", "TALLY_MASTERS_STALE",
-]);
+import { OVERRIDABLE_BLOCKER_CODES } from "./types";
 
 const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
 

@@ -9,6 +9,7 @@ import {
   type PurchaseAccountingSettings,
 } from "@/lib/purchase-accounting-settings";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+import { OVERRIDABLE_BLOCKER_CODES } from "@/lib/tally/purchase-posting/types";
 import { readCompanyMappings } from "@/lib/tally/company-mappings";
 import {
   serializeTallyConnectionStatus,
@@ -529,7 +530,7 @@ function masterOption(m: PurchasePostingMasterInput) {
 export function responseBody(context: LoadedContext, prepared: Awaited<ReturnType<typeof prepareContext>>["prepared"], options: { includeMasterOptions?: boolean } = {}) {
   const previewFile = prepared.source ? getSourceFile(context.documents, context.files, prepared.source.documentId) : null;
   const postingVerified = context.posting?.status === "created";
-  const blockers = postingVerified ? [] : prepared.blockers;
+  const blockers = postingVerified ? [] : prepared.blockers.map((b) => ({ ...b, overridable: OVERRIDABLE_BLOCKER_CODES.has(b.code) }));
   const warnings = postingVerified ? [] : prepared.warnings;
   const cs = context.connectionStatus;
   return {
