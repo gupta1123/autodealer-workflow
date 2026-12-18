@@ -3,7 +3,7 @@ import type { DocType } from "@/types/pipeline";
 import { callOpenRouter, getQualityExtractionModel, getQualityExtractionReasoning, withFastModel } from "../openrouter";
 import { PACKET_AI_CONCURRENCY, SUPPORTED_DOC_TYPES } from "./constants";
 import { inferDocTypeFromFilename, normaliseDocType, refineDocTypeFromVisibleText } from "./doc-refinement";
-import { hasMeaningfulTextPages, isLikelyBlankPageImage } from "./pdf-media";
+import { type PageImageSource, getPageImageRange, hasMeaningfulTextPages, isPageImageBlank, pageImageBudgetInputs, pageImageCount } from "./pdf-media";
 import { mapWithConcurrency, safeJsonParse, toText } from "./shared-helpers";
 
 
@@ -377,14 +377,19 @@ async function splitPdfPagesIndividually(params: {
 export async function splitPdfIntoDocumentGroups(params: {
   fileName: string;
   textPages: string[];
-  pageImages: string[];
+  pageImages: PageImageSource;
   onBatchDone?: (done: number, total: number) => Promise<void> | void;
 }): Promise<PdfDocumentGroup[]> {
-  const pageCount = Math.max(params.textPages.length, params.pageImages.length);
-  if (pageCount <= 1 || !params.pageImages.length) {
-    return splitPdfBatchIntoDocumentGroups(params);
+  const renderedCount = pageImageCount(params.pageImages);
+  const pageCount = Math.max(params.textPages.length, renderedCount);
+  if (pageCount <= 1 || !renderedCount) {
+    return splitPdfBatchIntoDocumentGroups({
+      fileName: params.fileName,
+      textPages: params.textPages,
+      pageImages: getPageImageRange(params.pageImages, 0, renderedCount),
+    });
   }
-  const batches = planImageBatches(params.pageImages, pageCount);
+  const batches = planImageBatches(pageImageBudgetInputs(params.pageImages), pageCount);
   await params.onBatchDone?.(0, batches.length);
   let batchesDone = 0;
   // Batches are independent (each already shares a boundary page with the next), so they run in
@@ -395,7 +400,7 @@ export async function splitPdfIntoDocumentGroups(params: {
       const localGroups = await splitPdfBatchIntoDocumentGroups({
         fileName: params.fileName,
         textPages: params.textPages.slice(start, end),
-        pageImages: params.pageImages.slice(start, end),
+        pageImages: getPageImageRange(params.pageImages, start, end),
       });
       return localGroups.map((group) => ({ ...group, pageStart: group.pageStart + start, pageEnd: group.pageEnd + start }));
     });
@@ -575,12 +580,16 @@ export function dropRedundantPdfGroups(groups: PdfDocumentGroup[]) {
 
 
 // Blank back sides become part of the document before them instead of separate "Unknown" cards.
-export async function absorbBlankPdfPages(groups: PdfDocumentGroup[], textPages: string[], pageImages: string[]) {
+export async function absorbBlankPdfPages(groups: PdfDocumentGroup[], textPages: string[], pageImages: PageImageSource) {
+  const renderedCount = pageImageCount(pageImages);
   const result: PdfDocumentGroup[] = [];
   for (const group of groups) {
     const previous = result[result.length - 1];
     const pageCount = group.pageEnd - group.pageStart + 1;
-    const images = pageImages.slice(group.pageStart - 1, group.pageEnd);
+    const indices: number[] = [];
+    for (let i = group.pageStart - 1; i < Math.min(group.pageEnd, renderedCount); i += 1) {
+      if (i >= 0) indices.push(i);
+    }
     const hasText = textPages
       .slice(group.pageStart - 1, group.pageEnd)
       .some((page) => page.replace(/\s+/g, "").length > 20);
@@ -590,8 +599,8 @@ export async function absorbBlankPdfPages(groups: PdfDocumentGroup[], textPages:
       previous.documentType !== "Unknown" &&
       previous.pageEnd === group.pageStart - 1 &&
       !hasText &&
-      images.length === pageCount &&
-      (await Promise.all(images.map(isLikelyBlankPageImage))).every(Boolean)
+      indices.length === pageCount &&
+      (await Promise.all(indices.map((i) => isPageImageBlank(pageImages, i)))).every(Boolean)
     ) {
       result[result.length - 1] = { ...previous, pageEnd: group.pageEnd };
       continue;

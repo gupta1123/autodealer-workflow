@@ -17,14 +17,15 @@ export function isImageSizeError(error: unknown): boolean {
 
 // One shared boundary page lets document grouping see continuations without
 // ever sending the entire packet in one request.
-export function planImageBatches(images: string[], pageCount = images.length) {
+export function planImageBatches(images: Array<string | number>, pageCount = images.length) {
   const batches: Array<{ start: number; end: number; bytes: number }> = [];
   let start = 0;
   while (start < pageCount) {
     let end = start;
     let bytes = 0;
     while (end < pageCount && end - start < IMAGE_REQUEST_MAX_PAGES) {
-      const nextBytes = images[end] ? imageDataBytes(images[end]) : 0;
+      const entry = images[end];
+      const nextBytes = typeof entry === "number" ? entry : entry ? imageDataBytes(entry) : 0;
       if (nextBytes > IMAGE_REQUEST_BUDGET_BYTES) {
         throw new Error("Packet image request exceeds the safe image budget for a single page.");
       }

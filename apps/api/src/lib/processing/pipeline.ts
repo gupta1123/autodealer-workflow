@@ -14,7 +14,7 @@ import { enrichFastagContinuationDocs } from "./pipeline/eway-and-fastag";
 import { collapseDuplicateInvoiceCopies, needsImageFallbackForTextExtraction } from "./pipeline/invoice-copies";
 import { applyIdentifierQualityGuards, enrichCorroboratedVehicleNumbers, enrichEWayBillCoreFields, enrichEWayBillParties, enrichGstinConsensusValues, enrichInvoiceEWayBillNumbers, enrichPurchaseOrderCoreFields, enrichWeighmentVehicleNumbers, normalizeIdentifierDisplayFields } from "./pipeline/packet-consensus";
 import { type PipelineCheckpoint, extractDataFromImagePages, extractDataFromTextPages, extractPdfDocumentGroups, pdfGroupCheckpointKey, retryWeakImageExtraction, retryWeakPdfTextExtractionFromImages } from "./pipeline/page-extraction";
-import { extractPdfTextPages, getFileMimeType, hasMeaningfulTextPages, imageBytesToProviderDataUrl, renderPdfToImagePages } from "./pipeline/pdf-media";
+import { type PdfPageImageStore, emptyPageImageStore, extractPdfTextPages, getFileMimeType, hasMeaningfulTextPages, imageBytesToProviderDataUrl, renderPdfToImagePages, renderPdfToImageStore } from "./pipeline/pdf-media";
 import { type PdfDocumentGroup, classifyDocumentFromImage, classifyDocumentFromText, dropRedundantPdfGroups, splitPdfIntoDocumentGroups } from "./pipeline/pdf-splitting";
 import { formatNumberForField, normalizeWeightForDisplay } from "./pipeline/shared-helpers";
 
@@ -147,7 +147,7 @@ export async function extractFileDocuments(params: {
     });
     fileDocuments = [document];
   } else if (mimeType === "application/pdf") {
-    const textPages = await extractPdfTextPages(bytes.slice());
+    const textPages = await extractPdfTextPages(bytes);
     // Standard mode keeps one case, but a packet can still contain multiple documents.
     if (analysisMode === "smart_split" || textPages.length > 1) {
       await params.onProgress?.(0.02, `Rendering PDF pages (${position})`, { step: "render", done: 0, total: 1 });
@@ -159,11 +159,11 @@ export async function extractFileDocuments(params: {
           params.checkpoint?.get(pdfGroupCheckpointKey(group))
         );
 
-      let pageImages: string[] = [];
+      let pageImages: PdfPageImageStore = emptyPageImageStore();
       if (!allGroupsExtracted) {
         try {
           pageImages = await timeStage("render", () =>
-            renderPdfToImagePages(bytes, {
+            renderPdfToImageStore(bytes, {
               maxPages: PDF_SMART_SPLIT_MAX_PAGES,
               sourceName: fileName,
             })
@@ -179,59 +179,63 @@ export async function extractFileDocuments(params: {
         }
       }
 
-      const pagesNotRendered = Math.max(0, textPages.length - Math.max(pageImages.length, PDF_SMART_SPLIT_MAX_PAGES));
-      if (pagesNotRendered > 0 && pageImages.length > 0) {
-        console.warn(
-          `[packet-processing] "${fileName}" has ${textPages.length} pages; pages beyond ${pageImages.length} are not analysed.`
-        );
-      }
-
-      if (!savedGroups) {
-        await params.onProgress?.(0.06, `Finding documents in the PDF (${position})`, {
-          step: "group",
-          done: 0,
-          total: 1,
-          pages: Math.max(textPages.length, pageImages.length),
-        });
-      }
-      const groups =
-        savedGroups ??
-        (await timeStage("group", () =>
-          splitPdfIntoDocumentGroups({
-            fileName,
-            textPages,
-            pageImages,
-            onBatchDone: async (done, total) => {
-              await params.onProgress?.(
-                0.06 + (done / Math.max(1, total)) * 0.19,
-                `Finding documents in the PDF (${position})`,
-                { step: "group", done, total, pages: Math.max(textPages.length, pageImages.length) }
-              );
-            },
-          })
-        ));
-      if (!savedGroups) await params.checkpoint?.set("groups", groups);
-
-      fileDocuments = await timeStage("extract", () => extractPdfDocumentGroups({
-        fileName,
-        textPages,
-        pageImages,
-        groups,
-        checkpoint: params.checkpoint,
-        onGroupProgress: async ({ done, total }) => {
-          await params.onProgress?.(
-            0.25 + (done / Math.max(1, total)) * 0.75,
-            `Extracting documents: ${done} of ${total} done`,
-            { step: "extract", done, total }
+      try {
+        const pagesNotRendered = Math.max(0, textPages.length - Math.max(pageImages.length, PDF_SMART_SPLIT_MAX_PAGES));
+        if (pagesNotRendered > 0 && pageImages.length > 0) {
+          console.warn(
+            `[packet-processing] "${fileName}" has ${textPages.length} pages; pages beyond ${pageImages.length} are not analysed.`
           );
-        },
-      }));
-      if (pagesNotRendered > 0 && fileDocuments.length) {
-        const last = fileDocuments[fileDocuments.length - 1];
-        fileDocuments[fileDocuments.length - 1] = {
-          ...last,
-          md: `${last.md}\n\n> Pages ${pageImages.length + 1}-${textPages.length} of this PDF were not analysed (limit ${pageImages.length} pages).`,
-        };
+        }
+
+        if (!savedGroups) {
+          await params.onProgress?.(0.06, `Finding documents in the PDF (${position})`, {
+            step: "group",
+            done: 0,
+            total: 1,
+            pages: Math.max(textPages.length, pageImages.length),
+          });
+        }
+        const groups =
+          savedGroups ??
+          (await timeStage("group", () =>
+            splitPdfIntoDocumentGroups({
+              fileName,
+              textPages,
+              pageImages,
+              onBatchDone: async (done, total) => {
+                await params.onProgress?.(
+                  0.06 + (done / Math.max(1, total)) * 0.19,
+                  `Finding documents in the PDF (${position})`,
+                  { step: "group", done, total, pages: Math.max(textPages.length, pageImages.length) }
+                );
+              },
+            })
+          ));
+        if (!savedGroups) await params.checkpoint?.set("groups", groups);
+
+        fileDocuments = await timeStage("extract", () => extractPdfDocumentGroups({
+          fileName,
+          textPages,
+          pageImages,
+          groups,
+          checkpoint: params.checkpoint,
+          onGroupProgress: async ({ done, total }) => {
+            await params.onProgress?.(
+              0.25 + (done / Math.max(1, total)) * 0.75,
+              `Extracting documents: ${done} of ${total} done`,
+              { step: "extract", done, total }
+            );
+          },
+        }));
+        if (pagesNotRendered > 0 && fileDocuments.length) {
+          const last = fileDocuments[fileDocuments.length - 1];
+          fileDocuments[fileDocuments.length - 1] = {
+            ...last,
+            md: `${last.md}\n\n> Pages ${pageImages.length + 1}-${textPages.length} of this PDF were not analysed (limit ${pageImages.length} pages).`,
+          };
+        }
+      } finally {
+        pageImages.cleanup();
       }
     } else if (hasMeaningfulTextPages(textPages)) {
       const documentType = await classifyDocumentFromText(textPages, fileName);

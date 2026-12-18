@@ -6,7 +6,7 @@ import { AMOUNT_EXTRACTION_INSTRUCTION, CONSIGNEE_EXTRACTION_INSTRUCTION, IMAGE_
 import { applyVisibleDocTypeRefinement, buildMarkdown, fallbackDoc } from "./doc-refinement";
 import { applyEWayBillAddressFallback, applyFastagDetailsFallback } from "./eway-and-fastag";
 import { isWeakExtraction, mapFields, mergeExtractedDocs, needsImageFallbackForTextExtraction } from "./invoice-copies";
-import { hasMeaningfulTextPages, isLikelyBlankPageImage, renderPdfToImagePages } from "./pdf-media";
+import { type PageImageSource, getPageImageAt, hasMeaningfulTextPages, isPageImageBlank, pageImageCount, renderPdfToImagePages } from "./pdf-media";
 import { type PdfDocumentGroup, absorbBlankPdfPages, classifyDocumentFromImage, dropRedundantPdfGroups, pageRangeLabel } from "./pdf-splitting";
 import { applyConsigneeBuyerGuard, applyInvoicePoReferenceFallback, applyPhotoEvidenceVehicleVisibilityCopy, applyPoNumberLabelGuard, applyPurchaseOrderDateFallback, applyPurchaseOrderTermsFallback, applyVisibleStoreEvidenceFallback, formatDocType, getAllowedFieldKeysForDocType, getDocumentSpecificExtractionInstruction, getLineItemExtractionInstruction } from "./prompts-and-guards";
 import { mapWithConcurrency, safeJsonParse, toText } from "./shared-helpers";
@@ -28,11 +28,12 @@ export function pdfGroupCheckpointKey(group: PdfDocumentGroup) {
 export async function extractPdfDocumentGroups(params: {
   fileName: string;
   textPages: string[];
-  pageImages: string[];
+  pageImages: PageImageSource;
   groups: PdfDocumentGroup[];
   checkpoint?: PipelineCheckpoint;
   onGroupProgress?: (details: { done: number; total: number }) => Promise<void> | void;
 }) {
+  const renderedCount = pageImageCount(params.pageImages);
   const hasText = hasMeaningfulTextPages(params.textPages);
   const distinctGroups = dropRedundantPdfGroups(params.groups);
   if (distinctGroups.length < params.groups.length) {
@@ -57,23 +58,25 @@ export async function extractPdfDocumentGroups(params: {
     const sourceHint = `${params.fileName} (${pageRangeLabel(group)})`;
     const groupFileName = sourceHint;
     const groupTextPages = params.textPages.slice(pageStartIndex, pageEndIndex);
-    const allGroupPageImages = params.pageImages.slice(pageStartIndex, pageEndIndex);
+    const pageIndices: number[] = [];
+    for (let i = Math.max(0, pageStartIndex); i < Math.min(pageEndIndex, renderedCount); i += 1) pageIndices.push(i);
     const hasGroupText = groupTextPages.some((page) => page.replace(/\s+/g, "").length > 20);
-    const blankPages = await Promise.all(allGroupPageImages.map(isLikelyBlankPageImage));
+    const blankPages = await Promise.all(pageIndices.map((i) => isPageImageBlank(params.pageImages, i)));
 
     // Blank "Unknown" pages keep their placeholder card but do not pay for an AI call.
     const skipBlankGroup =
       group.documentType === "Unknown" &&
       !hasGroupText &&
-      allGroupPageImages.length > 0 &&
+      pageIndices.length > 0 &&
       blankPages.every(Boolean);
 
     // Blank back sides of a double-sided scan stay in the document's page range but are not
     // sent to the AI: on a near-empty page with faint show-through it can invent a whole
     // invoice, and its fields then overwrite the real page's fields.
-    const groupPageImages = blankPages.some(Boolean) && !blankPages.every(Boolean)
-      ? allGroupPageImages.filter((_, index) => !blankPages[index])
-      : allGroupPageImages;
+    const activePageIndices = blankPages.some(Boolean) && !blankPages.every(Boolean)
+      ? pageIndices.filter((_, index) => !blankPages[index])
+      : pageIndices;
+    const groupPageImages = skipBlankGroup ? [] : activePageIndices.map((i) => getPageImageAt(params.pageImages, i));
 
     // A page with real content that grouping left as "Unknown" (a photo, a stamp page) gets a
     // type of its own so it is extracted instead of shown as an empty card.

@@ -12,7 +12,7 @@ export const PDF_RENDER_DPI = Number(process.env.PACKET_PDF_RENDER_DPI ?? 160);
 
 export const PDF_RENDER_JPEG_QUALITY = Math.min(100, Math.max(60, Number(process.env.PACKET_PDF_RENDER_JPEG_QUALITY ?? 90) || 90));
 
-export const PDF_RENDER_PARALLEL_RANGES = Math.max(1, Math.min(6, Number(process.env.PACKET_PDF_RENDER_PARALLEL ?? 4) || 4));
+export const PDF_RENDER_PARALLEL_RANGES = Math.max(1, Math.min(6, Number(process.env.PACKET_PDF_RENDER_PARALLEL ?? 1) || 1));
 
 export const PDF_RENDER_MAX_PAGES =Number(process.env.PACKET_PDF_RENDER_MAX_PAGES ?? 8);
 
