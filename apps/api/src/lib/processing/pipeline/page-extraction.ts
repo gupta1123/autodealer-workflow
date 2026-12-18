@@ -25,6 +25,28 @@ export function pdfGroupCheckpointKey(group: PdfDocumentGroup) {
 }
 
 
+const FAST_EXTRACTION_DOC_TYPES = new Set<DocType>([
+  "E-Way Bill",
+  "PAN Card",
+  "Driving Licence",
+  "Vehicle Registration Certificate",
+  "FASTag Toll Proof",
+  "Photo Evidence",
+  "Transport Permit",
+]);
+
+type ExtractionReasoningOption = NonNullable<Parameters<typeof callOpenRouter>[1]>["reasoning"];
+
+function firstPassModelOptions(documentType: DocType): {
+  model?: string;
+  reasoning?: ExtractionReasoningOption;
+} {
+  if (!FAST_EXTRACTION_DOC_TYPES.has(documentType)) return {};
+  const fastModel = process.env.OPENROUTER_FAST_MODEL?.trim();
+  if (!fastModel) return {};
+  return { model: fastModel, reasoning: { effort: "low", exclude: true } };
+}
+
 export async function extractPdfDocumentGroups(params: {
   fileName: string;
   textPages: string[];
@@ -85,6 +107,7 @@ export async function extractPdfDocumentGroups(params: {
       documentType = await classifyDocumentFromImage(groupPageImages[0], groupFileName);
     }
 
+    const firstPassOptions = firstPassModelOptions(documentType);
     let document = skipBlankGroup
       ? fallbackDoc(groupFileName, documentType, {
           pages: Math.max(1, group.pageEnd - group.pageStart + 1),
@@ -95,12 +118,14 @@ export async function extractPdfDocumentGroups(params: {
               fileName: groupFileName,
               textPages: groupTextPages,
               documentType,
+              ...firstPassOptions,
             })
         : groupPageImages.length
           ? await extractDataFromImagePages({
               fileName: groupFileName,
               pageImages: groupPageImages,
               documentType,
+              ...firstPassOptions,
             })
           : fallbackDoc(groupFileName, documentType, {
               pages: Math.max(1, group.pageEnd - group.pageStart + 1),
@@ -166,7 +191,7 @@ export async function extractDataFromImagePages(params: {
   pageImages: string[];
   documentType: DocType;
   model?: string;
-  reasoning?: ReturnType<typeof getQualityExtractionReasoning>;
+  reasoning?: ExtractionReasoningOption;
   qualityRetry?: boolean;
 }) {
   const allowedFieldKeys = getAllowedFieldKeysForDocType(params.documentType);
@@ -307,7 +332,7 @@ export async function extractDataFromTextPages(params: {
   textPages: string[];
   documentType: DocType;
   model?: string;
-  reasoning?: ReturnType<typeof getQualityExtractionReasoning>;
+  reasoning?: ExtractionReasoningOption;
   qualityRetry?: boolean;
 }) {
   const allowedFieldKeys = getAllowedFieldKeysForDocType(params.documentType);
