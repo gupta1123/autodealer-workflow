@@ -56,8 +56,10 @@ type CachedCaseList = {
   cases: SavedCaseRecord[];
   totalCount: number;
   totalPages: number;
+  cachedAt: number;
 };
 
+const CASE_LIST_FRESH_MS = 5_000;
 const caseListCache = new Map<string, CachedCaseList>();
 registerAccessCache('case-list',()=>caseListCache.clear());
 function cacheCaseList(key:string,value:CachedCaseList){
@@ -231,7 +233,7 @@ function getTallyPostingLabel(posting: SavedCaseRecord["tallyPosting"]) {
 
 export function CasesPage() {
   const router = useRouter();
-  const {snapshot, enforcementRequired}=useAccess();
+  const {snapshot, loading: accessLoading, enforcementRequired}=useAccess();
   const canDecide = !enforcementRequired || canAccess(snapshot, "purchases.prepare");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [decision, setDecision] = useState<{value: CaseDecision; rows: SavedCaseRecord[]} | null>(null);
@@ -277,8 +279,16 @@ export function CasesPage() {
     [dateFrom, dateTo, posting, currentPage, debouncedSearchQuery, selectedApproval, selectedReconciliation, pageSize,cacheEpoch,listRevision,snapshot?.member.user_id,snapshot?.organizationId,snapshot?.revision]
   );
 
-  const eligibleRows = canDecide ? cases.filter(row => row.status === "completed") : [];
-  const selectedRows = eligibleRows.filter(row => selectedIds.includes(row.id));
+  const eligibleRows = useMemo(
+    () => (canDecide ? cases.filter(row => row.status === "completed") : []),
+    [canDecide, cases]
+  );
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedRows = useMemo(
+    () => eligibleRows.filter(row => selectedIdSet.has(row.id)),
+    [eligibleRows, selectedIdSet]
+  );
+  const silentRefreshRef = useRef<(() => void) | null>(null);
   useEffect(() => { setSelectedIds([]); }, [cacheKey]);
 
   async function confirmDecision() {
@@ -341,18 +351,20 @@ export function CasesPage() {
   }, [rowsMode]);
 
   useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed === debouncedSearchQuery) return;
     const timeout = window.setTimeout(() => {
-      setDebouncedSearchQuery(searchQuery.trim());
+      setDebouncedSearchQuery(trimmed);
       setCurrentPage(1);
     }, 250);
 
     return () => window.clearTimeout(timeout);
-  }, [searchQuery]);
+  }, [searchQuery, debouncedSearchQuery]);
 
   useEffect(() => {
-    // Wait for the first window measurement so the list is fetched once at
-    // the right size instead of fetching a default and then refetching.
-    if (!pageSizeReady) return;
+    // Wait for both access context and the first window measurement so the list
+    // is fetched once at the right size instead of double-fetching with a flash.
+    if (accessLoading || !pageSizeReady) return;
     const cached = caseListCache.get(cacheKey);
     if (cached) {
       setCases(cached.cases);
@@ -365,6 +377,9 @@ export function CasesPage() {
     const controller = new AbortController();
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     let hasResults = Boolean(cached);
+    let knownTotalCount = cached?.totalCount ?? 0;
+    let consecutiveErrors = 0;
+    let pendingPollDelayMs: number | null = null;
 
     if (!cached) {
       setCases([]);
@@ -374,7 +389,17 @@ export function CasesPage() {
     }
     setError(null);
 
-    const refresh = () => fetchCasePage({
+    const scheduleNext = (delayMs: number) => {
+      clearTimeout(refreshTimer);
+      pendingPollDelayMs = delayMs;
+      if (document.visibilityState !== "visible") return;
+      refreshTimer = setTimeout(() => {
+        pendingPollDelayMs = null;
+        void refresh(true);
+      }, delayMs);
+    };
+
+    const refresh = (isBackgroundPoll = false) => fetchCasePage({
       scope: "active",
       limit: pageSize,
       page: currentPage,
@@ -384,12 +409,15 @@ export function CasesPage() {
       posting,
       approvalFilter: selectedApproval as "all" | "approved" | "pending" | "rejected",
       reconciliationFilter: selectedReconciliation as "all" | "clean" | "issues",
+      skipCount: isBackgroundPoll && knownTotalCount > 0,
       signal: controller.signal,
     })
       .then((payload) => {
-        if(controller.signal.aborted)return;
+        if (controller.signal.aborted) return;
         hasResults = true;
-        const nextTotalCount = payload.totalCount ?? payload.cases.length;
+        consecutiveErrors = 0;
+        const nextTotalCount = payload.totalCount ?? (isBackgroundPoll && knownTotalCount > 0 ? knownTotalCount : payload.cases.length);
+        knownTotalCount = nextTotalCount;
         const nextTotalPages = Math.max(1, Math.ceil(nextTotalCount / pageSize));
         if (currentPage > nextTotalPages) setCurrentPage(nextTotalPages);
         setCases(payload.cases);
@@ -400,6 +428,7 @@ export function CasesPage() {
           cases: payload.cases,
           totalCount: nextTotalCount,
           totalPages: nextTotalPages,
+          cachedAt: Date.now(),
         });
         const activeIds = payload.cases
           .filter((item) => item.status === "processing" || item.status === "queued")
@@ -422,7 +451,7 @@ export function CasesPage() {
               );
             })
             .catch(() => undefined);
-          refreshTimer = setTimeout(refresh, 4000);
+          scheduleNext(4000);
         } else {
           setProgressByCase({});
           // Purchase posts run one after another in the connector; keep their status live
@@ -430,22 +459,55 @@ export function CasesPage() {
           const postingInFlight = payload.cases.some((item) =>
             ["approved", "queued", "creating", "sending"].includes(item.tallyPosting?.status ?? "")
           );
-          if (postingInFlight) refreshTimer = setTimeout(refresh, 10_000);
+          if (postingInFlight) scheduleNext(10_000);
         }
       })
       .catch((loadError) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || (loadError && typeof loadError === "object" && (loadError as { name?: string }).name === "AbortError")) return;
         if (hasResults) {
-          refreshTimer = setTimeout(refresh, 5000);
+          consecutiveErrors += 1;
+          if (consecutiveErrors <= 5) {
+            const backoffMs = Math.min(30_000, 5_000 * Math.pow(2, consecutiveErrors - 1));
+            scheduleNext(backoffMs);
+          }
           return;
         }
         setError(loadError instanceof Error ? loadError.message : "Failed to load cases.");
         setStatus("error");
       });
-    void refresh();
 
-    return () => { controller.abort(); clearTimeout(refreshTimer); };
-  }, [cacheKey, currentPage, debouncedSearchQuery, pageSize, pageSizeReady]);
+    silentRefreshRef.current = () => {
+      if (!controller.signal.aborted) void refresh(false);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && pendingPollDelayMs !== null) {
+        pendingPollDelayMs = null;
+        clearTimeout(refreshTimer);
+        void refresh(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const isFresh = cached && Date.now() - cached.cachedAt < CASE_LIST_FRESH_MS;
+    if (isFresh) {
+      const hasActive = cached.cases.some((item) => item.status === "processing" || item.status === "queued");
+      const hasPosting = cached.cases.some((item) =>
+        ["approved", "queued", "creating", "sending"].includes(item.tallyPosting?.status ?? "")
+      );
+      if (hasActive) scheduleNext(4000);
+      else if (hasPosting) scheduleNext(10_000);
+    } else {
+      void refresh(false);
+    }
+
+    return () => {
+      controller.abort();
+      clearTimeout(refreshTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      silentRefreshRef.current = null;
+    };
+  }, [accessLoading, cacheKey, currentPage, dateFrom, dateTo, debouncedSearchQuery, pageSize, pageSizeReady, posting, selectedApproval, selectedReconciliation]);
 
   async function handleConfirmDelete() {
     if (!pendingCase) return;
@@ -680,15 +742,13 @@ export function CasesPage() {
                         >
                           {canDecide && <TableCell className="w-8 px-1">
                             {item.status === "completed" && <input type="checkbox" aria-label={`Select ${getCaseTitle(item)}`}
-                              checked={selectedIds.includes(item.id)} onChange={() => setSelectedIds(ids => ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id])} />}
+                              checked={selectedIdSet.has(item.id)} onChange={() => setSelectedIds(ids => ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id])} />}
                           </TableCell>}
                           {/* Customer Name */}
                           <TableCell className="pl-0 pr-3 py-2 font-medium text-[#111827]">
                             <Link
                               href={`/cases/${item.id}`}
                               className="hover:underline hover:text-[#2b1a10] flex max-w-[260px] items-baseline gap-1 font-medium text-[13px]"
-                              onFocus={() => router.prefetch(`/cases/${item.id}`)}
-                              onMouseEnter={() => router.prefetch(`/cases/${item.id}`)}
                             >
                               <span className="truncate">{caseName(item)}</span>
                               <span className="shrink-0">{uploadBatchSuffix(item.uploadBatch, item.tallyPosting?.status)}</span>
@@ -862,7 +922,11 @@ export function CasesPage() {
         variant={decision.value === "accepted" ? "default" : "danger"} loading={deciding}
         onOpenChange={open => { if (!open && !deciding) setDecision(null); }} onConfirm={confirmDecision} />}
       <Dialog open={Boolean(preview)} onOpenChange={open => {
-        if (!open) { setPreview(null); caseListCache.clear(); setListRevision(value => value + 1); }
+        if (!open) {
+          setPreview(null);
+          caseListCache.delete(cacheKey);
+          silentRefreshRef.current?.();
+        }
       }}>
         {preview && <DialogContent placement="right" aria-describedby={undefined} className="max-w-4xl gap-0 p-0">
           <DialogTitle className="border-b px-5 py-4 pr-16 text-base">Voucher for {getCaseTitle(preview)}</DialogTitle>

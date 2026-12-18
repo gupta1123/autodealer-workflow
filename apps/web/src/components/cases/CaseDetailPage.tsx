@@ -892,9 +892,7 @@ function getFriendlyAnalysisStage(stage: string | null, status: "idle" | "proces
 }
 
 function CaseDetailSkeleton() {
-  const useRedesignedSkeleton = true;
-  if (useRedesignedSkeleton) {
-    return (
+  return (
       <div className={styles.redesignPage} aria-label="Loading case details" aria-busy="true">
         {/* compactHeader — mirrors CaseDetailRedesign compactHeader */}
         <header className={styles.compactHeader}>
@@ -1002,169 +1000,6 @@ function CaseDetailSkeleton() {
         </section>
       </div>
     );
-  }
-  return (
-    <div className={styles.page} aria-label="Loading case details" aria-busy="true">
-      <header className={styles.header}>
-        <Skeleton className="h-7 w-7 shrink-0 rounded-md bg-slate-100" />
-        <div className={styles.breadcrumb}>
-          <Skeleton className="h-3.5 w-44 bg-slate-100" />
-          <span className={styles.breadcrumbSeparator}>/</span>
-          <Skeleton className="h-3.5 w-36 bg-slate-100" />
-        </div>
-        <div className={styles.headerSpacer} />
-        <Skeleton className="hidden h-3.5 w-48 bg-slate-100 lg:block" />
-        <Skeleton className="h-6 w-20 rounded-full bg-rose-50" />
-      </header>
-
-      <div className={`${styles.reviewBar} ${styles.reviewBarRed}`}>
-        <span className={styles.severityDot} />
-        <div className={styles.reviewCopy}>
-          <Skeleton className="h-3.5 w-48 bg-slate-100" />
-          <Skeleton className="mt-1.5 h-2.5 w-80 max-w-[52vw] bg-slate-100" />
-        </div>
-        <Skeleton className="h-3 w-12 bg-slate-100" />
-        <Skeleton className="h-7 w-36 rounded-md bg-slate-200" />
-      </div>
-
-      <section className={styles.packetStrip} aria-label="Loading documents in packet">
-        <div className={styles.packetStripLabel}>
-          Documents in packet <span>· 5</span>
-        </div>
-        <div className={styles.packetCards}>
-          {Array.from({ length: 5 }).map((_, index) => (
-            <div
-              key={index}
-              className={`${styles.packetCard} ${styles.skeletonPacketCard} ${index === 0 ? styles.packetCardActive : ""}`}
-            >
-              <span className={styles.packetCardTopline}>
-                <Skeleton className="h-4 w-12 rounded bg-slate-100" />
-                <Skeleton className="ml-auto h-1.5 w-1.5 rounded-full bg-slate-200" />
-              </span>
-              <Skeleton className="mt-2 h-3.5 w-28 bg-slate-100" />
-              <Skeleton className="mt-2 h-2.5 w-20 bg-slate-100" />
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <div className={styles.mobileControls} aria-hidden="true">
-        <Skeleton className="h-8 flex-1 rounded-md bg-slate-100" />
-        <Skeleton className="h-8 flex-1 rounded-md bg-slate-100" />
-      </div>
-      <div className={styles.mobileDocuments} aria-hidden="true">
-        {Array.from({ length: 3 }).map((_, index) => (
-          <Skeleton key={index} className="h-12 min-w-32 rounded-md bg-slate-100" />
-        ))}
-      </div>
-
-      <div
-        className={`${styles.workspace} ${styles.desktopWorkspace}`}
-        style={{ "--data-pane-width": `${DEFAULT_DATA_PANE_WIDTH}px` } as CSSProperties}
-      >
-        <main className={styles.viewerPane}>
-          <div className={styles.viewerToolbar}>
-            <Skeleton className="h-3.5 w-24 bg-slate-100" />
-            <Skeleton className="h-3 w-20 bg-slate-100" />
-            <span className={styles.toolbarDivider} />
-            <Skeleton className="h-5 w-20 bg-slate-100" />
-            <div className={styles.zoomControls}>
-              <Skeleton className="h-5 w-28 bg-slate-100" />
-            </div>
-          </div>
-          <div className={styles.viewerCanvas}>
-            <div className={styles.skeletonPreviewStage}>
-              <div className={styles.skeletonPdfPage}>
-                <div className={styles.skeletonPdfHeader}>
-                  <div className="space-y-2">
-                    <Skeleton className="h-6 w-56 bg-slate-100" />
-                    <Skeleton className="h-2.5 w-48 bg-slate-100" />
-                    <Skeleton className="h-2.5 w-36 bg-slate-100" />
-                  </div>
-                  <div className="flex flex-col items-end space-y-2">
-                    <Skeleton className="h-5 w-40 bg-slate-100" />
-                    <Skeleton className="h-2.5 w-32 bg-slate-100" />
-                    <Skeleton className="h-2.5 w-24 bg-slate-100" />
-                  </div>
-                </div>
-                <div className={styles.skeletonPdfRule} />
-                <div className={styles.skeletonPdfPanel}>
-                  <div className="space-y-2">
-                    <Skeleton className="h-2.5 w-14 bg-slate-200" />
-                    <Skeleton className="h-3.5 w-40 bg-slate-200" />
-                    <Skeleton className="h-2.5 w-48 bg-slate-200" />
-                  </div>
-                  <div className="space-y-2">
-                    <Skeleton className="h-2.5 w-14 bg-slate-200" />
-                    <Skeleton className="h-3.5 w-40 bg-slate-200" />
-                    <Skeleton className="h-2.5 w-44 bg-slate-200" />
-                  </div>
-                </div>
-                <div className={styles.skeletonPdfTable}>
-                  <div className={styles.skeletonPdfTableHead} />
-                  {Array.from({ length: 6 }).map((_, index) => (
-                    <div key={index} className={styles.skeletonPdfTableRow}>
-                      <Skeleton className="h-2.5 w-36 bg-slate-100" />
-                      <Skeleton className="h-2.5 w-16 bg-slate-100" />
-                      <Skeleton className="h-2.5 w-10 bg-slate-100" />
-                      <Skeleton className="h-2.5 w-20 bg-slate-100" />
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </main>
-
-        <div className={styles.paneResizeHandle} aria-hidden="true">
-          <GripVertical />
-        </div>
-
-        <aside className={styles.dataPane} aria-label="Loading extracted document data">
-          <div className={styles.dataTabs}>
-            {Array.from({ length: 3 }).map((_, index) => (
-              <div key={index} className={`${styles.dataTab} ${index === 0 ? styles.dataTabActive : ""}`}>
-                <Skeleton className={`h-3 bg-slate-100 ${index === 1 ? "w-16" : "w-12"}`} />
-                <Skeleton className="h-2.5 w-3 bg-slate-100" />
-              </div>
-            ))}
-          </div>
-          <div className={styles.dataBody}>
-            <div className={styles.dataHint}>
-              <Skeleton className="h-3.5 w-3.5 rounded-full bg-slate-100" />
-              <Skeleton className="h-2.5 w-56 max-w-[80%] bg-slate-100" />
-            </div>
-            <div className={styles.dataGroupLabel}>
-              <Skeleton className="h-2.5 w-28 bg-slate-100" />
-            </div>
-            {Array.from({ length: 9 }).map((_, index) => (
-              <div key={index} className={styles.fieldRow}>
-                <Skeleton className={`h-2.5 bg-slate-100 ${index % 3 === 0 ? "w-24" : "w-32"}`} />
-                <Skeleton className={`mt-2 h-3 bg-slate-100 ${index % 2 === 0 ? "w-44" : "w-52"}`} />
-              </div>
-            ))}
-          </div>
-        </aside>
-      </div>
-
-      <div className={`${styles.workspace} ${styles.legacyMobileWorkspace}`} aria-hidden="true">
-        <main className={styles.viewerPane}>
-          <div className={styles.viewerToolbar}>
-            <Skeleton className="h-3.5 w-24 bg-slate-100" />
-            <Skeleton className="h-3 w-20 bg-slate-100" />
-            <div className={styles.zoomControls}>
-              <Skeleton className="h-5 w-20 bg-slate-100" />
-            </div>
-          </div>
-          <div className={styles.viewerCanvas}>
-            <div className={styles.skeletonPreviewStage}>
-              <div className={styles.skeletonPdfPage} />
-            </div>
-          </div>
-        </main>
-      </div>
-    </div>
-  );
 }
 
 function RecycledCaseBanner({
@@ -1343,8 +1178,11 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
     });
   }, [detail, displayDocuments]);
 
+  const pollingCaseId = detail?.case.id ?? null;
+  const pollingCaseStatus = detail?.case.status ?? null;
+
   useEffect(() => {
-    if (!detail || detail.case.status !== "processing") {
+    if (!pollingCaseId || pollingCaseStatus !== "processing") {
       return;
     }
 
@@ -1352,30 +1190,35 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
     let timeoutId: number | undefined;
     let pollCount = 0;
     let shownProgress = 0;
+    let waitingForVisible = false;
 
     const scheduleNext = () => {
       if (!active) return;
+      if (document.hidden) {
+        waitingForVisible = true;
+        return;
+      }
       // 3s at first, easing to 10s for long-running analyses.
       const delay = Math.min(10000, 3000 + Math.floor(pollCount / 10) * 1000);
       timeoutId = window.setTimeout(() => void pollStatus(), delay);
     };
 
     const pollStatus = async () => {
-      // Do not poll from a background tab; resume when it becomes visible again.
+      // Do not poll from a background tab; resume immediately when visible again.
       if (document.hidden) {
-        scheduleNext();
+        waitingForVisible = true;
         return;
       }
       pollCount += 1;
 
       try {
-        const nextStatus = await fetchCaseAnalysisStatus(detail.case.id);
+        const nextStatus = await fetchCaseAnalysisStatus(pollingCaseId);
         if (!active) return;
 
         if (nextStatus.caseStatus !== "processing") {
           // Finished, failed, or released by the server (for example after the case
           // came back from the recycle bin): reload the case and stop polling.
-          const refreshed = await fetchCaseDetail(detail.case.id);
+          const refreshed = await fetchCaseDetail(pollingCaseId);
           if (!active) return;
           setDetail(refreshed);
           if (nextStatus.caseStatus === "failed") {
@@ -1416,13 +1259,21 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
       }
     };
 
+    const onVisibilityChange = () => {
+      if (!document.hidden && waitingForVisible && active) {
+        waitingForVisible = false;
+        void pollStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     void pollStatus();
 
     return () => {
       active = false;
       window.clearTimeout(timeoutId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [detail, detail?.case.id, detail?.case.status]);
+  }, [pollingCaseId, pollingCaseStatus]);
 
   const fileLookup = useMemo(() => {
     const map = new Map<string, SavedCaseDetail["files"][number]>();
@@ -1833,7 +1684,7 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
   }, [previewPageIndex]);
 
   useEffect(() => {
-    if (!detail || !activePreviewFile) {
+    if (!detail || detail.case.id !== caseId || !activePreviewFile) {
       return;
     }
 
@@ -1877,7 +1728,7 @@ export function CaseDetailPage({ caseId }: { caseId: string }) {
     return () => {
       active = false;
     };
-  }, [activePreviewFile, detail, signedFileUrls]);
+  }, [activePreviewFile, caseId, detail, signedFileUrls]);
 
   const comparisonOptions = useMemo(
     () =>

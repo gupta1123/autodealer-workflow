@@ -74,8 +74,12 @@ export function TallyStatusProvider({children}: {children: React.ReactNode}) {
     const storageChanged = (event: StorageEvent) => {
       if (!event.key || /tally|selectedCompany|auth-token|organization/i.test(event.key)) invalidated();
     };
-    const focused = () => { update(); void refresh(); };
-    const timer = window.setInterval(focused, 1000);
+    const focused = () => {
+      if (document.visibilityState !== 'visible') return;
+      update();
+      void refresh();
+    };
+    const timer = window.setInterval(focused, 15_000);
     window.addEventListener('focus', focused); window.addEventListener('online', focused);
     window.addEventListener('offline', update); window.addEventListener('storage', storageChanged);
     window.addEventListener('kalika:tally-status-invalidated', invalidated);

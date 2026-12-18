@@ -188,7 +188,8 @@ async function GETHandler(request: Request) {
       .select(TALLY_CONNECTION_SELECT)
       .eq("owner_user_id", user.id)
       .or(`revoked_at.is.null,revoked_reason.in.(${RESUMABLE_REVOKE_REASONS.map(reason=>JSON.stringify(reason)).join(',')})`)
-      .order("updated_at", { ascending: false });
+      .order("updated_at", { ascending: false })
+      .limit(50);
 
     if (error) {
       throw error;
@@ -208,27 +209,37 @@ async function GETHandler(request: Request) {
 
     if (expiredPendingIds.length > 0) {
       const retiredAt = now.toISOString();
-      const { error: cleanupError } = await supabase
-        .from("tally_connections")
-        .update({
-          revoked_at: retiredAt,
-          revoked_reason: "Expired connector pairing attempt.",
-          pairing_code_hash: null,
-          pairing_code_expires_at: null,
-          last_error: "Pairing attempt expired. Start a new connection when ready.",
-          updated_at: retiredAt,
+      // Retire expired pairing attempts in the background so GET polls never block on an UPDATE.
+      void Promise.resolve(
+        supabase
+          .from("tally_connections")
+          .update({
+            revoked_at: retiredAt,
+            revoked_reason: "Expired connector pairing attempt.",
+            pairing_code_hash: null,
+            pairing_code_expires_at: null,
+            last_error: "Pairing attempt expired. Start a new connection when ready.",
+            updated_at: retiredAt,
+          })
+          .in("id", expiredPendingIds)
+          .eq("owner_user_id", user.id)
+          .is("revoked_at", null)
+      )
+        .then(({ error: cleanupError }) => {
+          if (cleanupError) {
+            console.warn("Could not retire expired Tally pairing attempts:", cleanupError);
+          }
         })
-        .in("id", expiredPendingIds)
-        .eq("owner_user_id", user.id)
-        .is("revoked_at", null);
-
-      if (cleanupError) {
-        console.warn("Could not retire expired Tally pairing attempts:", cleanupError);
-      }
+        .catch((cleanupError) => {
+          console.warn("Could not retire expired Tally pairing attempts:", cleanupError);
+        });
     }
 
+    const expiredSet = new Set(expiredPendingIds);
+    const activeRows = expiredSet.size > 0 ? rows.filter((row) => !expiredSet.has(row.id)) : rows;
+
     return jsonWithCors(request, {
-      connections: pickRelevantConnections(rows),
+      connections: pickRelevantConnections(activeRows),
       observedAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -391,6 +402,7 @@ async function POSTHandler(request: Request) {
         tally_url: normalizeTallyUrl(body.tallyUrl),
         pairing_code_hash: hashSecret(pairingCode),
         pairing_code_expires_at: createPairingExpiry(),
+        control_token_hash: hashSecret(controlToken),
         last_error: null,
       })
       .select(TALLY_CONNECTION_SELECT)

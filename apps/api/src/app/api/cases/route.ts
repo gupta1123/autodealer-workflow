@@ -315,16 +315,6 @@ function parseUploadGroups(value: FormDataEntryValue | null) {
   }
 }
 
-function sanitizeFileName(fileName: string) {
-  const cleaned = fileName
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "");
-
-  return cleaned || "upload";
-}
-
 function inferContentType(file: File) {
   if (file.type) {
     return file.type;
@@ -1008,9 +998,41 @@ const postingGroups: Record<string, string[]> = {
 
 type DirectoryFilters = { start: string | null; end: string | null; posting: string };
 
-function caseListQuery(supabase: ReturnType<typeof createSupabaseAdminClient>, columns: string, count: boolean, filters: DirectoryFilters) {
-  // An empty filtered embed selects cases without transferring any posting data.
-  const select = filters.posting === "all" ? columns : columns + ",matched_posting:purchase_invoice_tally_postings()";
+const EMBEDDED_TALLY_POSTING_COLUMNS = "status, tally_voucher_number, tally_created_at";
+
+function extractEmbeddedTallyPosting(row: unknown): CaseListTallyPosting | null | undefined {
+  if (!row || typeof row !== "object") return undefined;
+  const record = row as Record<string, unknown>;
+  const raw = "matched_posting" in record
+    ? record.matched_posting
+    : "tally_posting" in record
+      ? record.tally_posting
+      : undefined;
+  if (raw === undefined) return undefined;
+  const entry = Array.isArray(raw) ? raw[0] : raw;
+  if (!entry || typeof entry !== "object") return null;
+  const item = entry as Record<string, unknown>;
+  if (typeof item.status !== "string") return null;
+  return {
+    status: item.status,
+    voucherNumber: typeof item.tally_voucher_number === "string" ? item.tally_voucher_number : null,
+    postedAt: typeof item.tally_created_at === "string" ? item.tally_created_at : null,
+  };
+}
+
+function caseListQuery(
+  supabase: ReturnType<typeof createSupabaseAdminClient>,
+  columns: string,
+  count: boolean,
+  filters: DirectoryFilters,
+  includePostingEmbed = false
+) {
+  const postingSelect = filters.posting !== "all"
+    ? `,matched_posting:purchase_invoice_tally_postings(${includePostingEmbed ? EMBEDDED_TALLY_POSTING_COLUMNS : ""})`
+    : includePostingEmbed
+      ? `,tally_posting:purchase_invoice_tally_postings(${EMBEDDED_TALLY_POSTING_COLUMNS})`
+      : "";
+  const select = columns + postingSelect;
   let query = supabase.from("packet_cases").select(select, count ? { count: "exact" } : undefined);
   if (filters.start) query = query.gte("created_at", filters.start);
   if (filters.end) query = query.lt("created_at", filters.end);
@@ -1132,16 +1154,15 @@ async function GETHandler(request: Request) {
     const requestedPage = Number(url.searchParams.get("page"));
     const requestedScope = url.searchParams.get("scope");
     const shouldDeriveSummaryFromDocuments = url.searchParams.get("derive") === "documents";
+    const skipCount = url.searchParams.get("skipCount") === "1";
     const scope = requestedScope === "deleted" ? "deleted" : "active";
 
     // Recycle-bin visits opportunistically retry durable Storage cleanup left
-    // by a transient failure during permanent deletion.
+    // by a transient failure during permanent deletion (non-blocking so the list loads fast).
     if (scope === "deleted") {
-      try {
-        await processStorageCleanupQueue(supabase, user.id, { limit: 25 });
-      } catch (cleanupError) {
+      void processStorageCleanupQueue(supabase, user.id, { limit: 25 }).catch((cleanupError) => {
         console.error("Failed to retry pending Storage cleanup", cleanupError);
-      }
+      });
     }
     const searchQuery = normalizeCaseSearchQuery(url.searchParams.get("q"));
     const statusFilter = readCaseStatusFilter(url.searchParams.get("status"));
@@ -1174,16 +1195,19 @@ async function GETHandler(request: Request) {
         ? Math.floor(requestedPage)
         : null;
     const usePageNumbers = page !== null && !cursor;
+    const shouldCount = usePageNumbers && !skipCount;
+    const includePostingEmbed = scope === "active";
     const rangeStart = usePageNumbers ? (page - 1) * limit : null;
     const rangeEnd = rangeStart !== null ? rangeStart + limit - 1 : null;
 
     let data: CaseListRow[] | null = null;
     let totalCount: number | null = null;
     let queryMode = "database-pagination";
+    let embeddedPostingsByCaseId: Map<string, CaseListTallyPosting | null> | null = null;
 
     try {
       const queryStartedAt = nowMs();
-      let query = caseListQuery(supabase, LIST_COLUMNS, usePageNumbers, filters)
+      let query = caseListQuery(supabase, LIST_COLUMNS, shouldCount, filters, includePostingEmbed)
         .or(accessPredicate);
 
       if (scope === "deleted") {
@@ -1229,15 +1253,25 @@ async function GETHandler(request: Request) {
       if (result.error) {
         throw result.error;
       }
-      totalCount = usePageNumbers ? (result.count ?? 0) : null;
-      data = (result.data as unknown as CaseListRow[]).map(restoreCaseListMetadata);
+      totalCount = shouldCount ? (result.count ?? 0) : null;
+      const rawResultRows = (result.data ?? []) as unknown as Array<CaseListRow & Record<string, unknown>>;
+      if (includePostingEmbed) {
+        embeddedPostingsByCaseId = new Map();
+        for (const rawRow of rawResultRows) {
+          const embedded = extractEmbeddedTallyPosting(rawRow);
+          if (embedded !== undefined) {
+            embeddedPostingsByCaseId.set(rawRow.id, embedded);
+          }
+        }
+      }
+      data = rawResultRows.map(restoreCaseListMetadata);
     } catch (error) {
       if(error instanceof AccessError)return jsonWithCors(request,{error:error.message},{status:error.status});
       if (searchQuery && missingCaseColumn(error, 'search_text')) {
         queryMode = "database-pagination-search-fallback";
         const queryStartedAt = nowMs();
         const searchPattern = `%${escapePostgrestOrValue(escapeIlikePattern(searchQuery))}%`;
-        let fallbackSearchQuery = caseListQuery(supabase, LIST_COLUMNS, usePageNumbers, filters)
+        let fallbackSearchQuery = caseListQuery(supabase, LIST_COLUMNS, shouldCount, filters, includePostingEmbed)
           .or(accessPredicate);
 
         if (scope === "deleted") {
@@ -1299,8 +1333,18 @@ async function GETHandler(request: Request) {
         if (fallbackSearchResult.error) {
           throw fallbackSearchResult.error;
         }
-        totalCount = usePageNumbers ? (fallbackSearchResult.count ?? 0) : null;
-        data = (fallbackSearchResult.data as unknown as CaseListRow[]).map(restoreCaseListMetadata);
+        totalCount = shouldCount ? (fallbackSearchResult.count ?? 0) : null;
+        const fallbackRows = (fallbackSearchResult.data ?? []) as unknown as Array<CaseListRow & Record<string, unknown>>;
+        if (includePostingEmbed) {
+          embeddedPostingsByCaseId = new Map();
+          for (const rawRow of fallbackRows) {
+            const embedded = extractEmbeddedTallyPosting(rawRow);
+            if (embedded !== undefined) {
+              embeddedPostingsByCaseId.set(rawRow.id, embedded);
+            }
+          }
+        }
+        data = fallbackRows.map(restoreCaseListMetadata);
       } else {
         if (!isRecycleBinSchemaMissing(error)) {
           throw error;
@@ -1367,8 +1411,10 @@ async function GETHandler(request: Request) {
         ? await findHistoryProtectedCaseIds(supabase, pageRows.map((row) => row.id))
         : null;
     const postingsByCaseId = scope === "active"
-      ? await fetchTallyPostingsForList(supabase, pageRows.map((row) => row.id))
-      : new Map<string, CaseListTallyPosting>();
+      ? (embeddedPostingsByCaseId && embeddedPostingsByCaseId.size === pageRows.length
+          ? embeddedPostingsByCaseId
+          : await fetchTallyPostingsForList(supabase, pageRows.map((row) => row.id)))
+      : new Map<string, CaseListTallyPosting | null>();
 
     const serializeStartedAt = nowMs();
     const body = {

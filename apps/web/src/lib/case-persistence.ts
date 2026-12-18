@@ -202,6 +202,7 @@ export type FetchCasesOptions = {
   approvalFilter?: "all" | "approved" | "pending" | "rejected";
   reconciliationFilter?: "all" | "clean" | "issues";
   expiring?: boolean;
+  skipCount?: boolean;
   signal?: AbortSignal;
 };
 
@@ -288,38 +289,23 @@ async function readApiResponse<T>(response: Response) {
 async function performApiFetch(input: RequestInfo | URL, init?: RequestInit) {
   try {
     return await apiFetch(String(input), init);
-  } catch {
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw error;
+    }
+    if (error && typeof error === "object" && (error as { name?: string }).name === "AbortError") {
+      throw error;
+    }
     throw new ApiRequestError(
       "Unable to reach the server. Check your connection and try again."
     );
   }
 }
 
-function isAuthErrorPayload(payload: unknown, status?: number) {
+function isAuthErrorPayload(_payload: unknown, status?: number) {
   // HTTP 403 is a valid session without permission, including module/company
   // restrictions. It must never send an already signed-in user back to login.
-  if (status !== undefined) return status === 401;
-
-  if (!payload || typeof payload !== "object") {
-    return false;
-  }
-
-  const errorValue = (payload as { error?: unknown }).error;
-
-  if (typeof errorValue === "string") {
-    return /unauthorized|(?:session|token) (?:expired|invalid|missing|not (?:active|found))/i.test(errorValue);
-  }
-
-  if (errorValue && typeof errorValue === "object") {
-    const record = errorValue as Record<string, unknown>;
-    const combined = [record.message, record.details, record.hint]
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-      .join(" ");
-
-    return /unauthorized|(?:session|token) (?:expired|invalid|missing|not (?:active|found))/i.test(combined);
-  }
-
-  return false;
+  return status === 401;
 }
 
 function redirectToLogin(message: string) {
@@ -660,6 +646,7 @@ export async function fetchCasePage({
   approvalFilter,
   reconciliationFilter,
   expiring,
+  skipCount,
   signal,
 }: FetchCasesOptions): Promise<RecentCasesResponse> {
   const query = new URLSearchParams();
@@ -668,6 +655,7 @@ export async function fetchCasePage({
   if (createdFrom) query.set("createdFrom", createdFrom);
   if (createdBefore) query.set("createdBefore", createdBefore);
   if (posting && posting !== "all") query.set("posting", posting);
+  if (skipCount) query.set("skipCount", "1");
   if (cursor) {
     query.set("cursor", cursor);
   } else if (page && page > 0) {
@@ -836,8 +824,15 @@ export async function deleteCaseForever(caseId: string) {
   );
 }
 
-export async function fetchCaseDetail(caseId: string): Promise<CaseDetailResponse> {
-  const response = await performApiFetch(`/api/cases/${caseId}`, { cache: "no-store" });
+export async function fetchCaseDetail(
+  caseId: string,
+  options?: { includeMarkdown?: boolean; signal?: AbortSignal }
+): Promise<CaseDetailResponse> {
+  const suffix = options?.includeMarkdown === false ? "?includeMarkdown=0" : "";
+  const response = await performApiFetch(`/api/cases/${caseId}${suffix}`, {
+    cache: "no-store",
+    signal: options?.signal,
+  });
   const { payload, rawText } = await readApiResponse<CaseDetailResponse>(response);
 
   if (
@@ -859,6 +854,7 @@ export async function fetchCaseDetail(caseId: string): Promise<CaseDetailRespons
     documents: payload.documents,
     mismatches: payload.mismatches,
     packetIntelligence: payload.packetIntelligence ?? null,
+    shipmentCases: payload.shipmentCases,
   };
 }
 

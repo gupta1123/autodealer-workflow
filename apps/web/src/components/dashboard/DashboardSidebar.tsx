@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   LayoutDashboard,
   FolderOpen,
@@ -79,13 +79,13 @@ export interface DashboardSidebarProps {
 export function DashboardSidebar({ user, defaultCollapsed = false }: DashboardSidebarProps) {
   const pathname = usePathname();
   const {snapshot,enforcementRequired}=useAccess();
-  const visible=(href:string)=>!enforcementRequired||Boolean(snapshot&&(pagePermissions(href).length===0||pagePermissions(href).some(p=>canAccess(snapshot,p))));
-  const sections=SIDEBAR_SECTIONS.map(section=>({...section,items:section.items.filter(item=>visible(item.href))})).filter(section=>section.items.length>0);
+  const sections = useMemo(() => SIDEBAR_SECTIONS.map(section => ({ ...section, items: section.items.filter(item => !enforcementRequired || Boolean(snapshot && (pagePermissions(item.href).length === 0 || pagePermissions(item.href).some(p => canAccess(snapshot, p))))) })).filter(section => section.items.length > 0), [enforcementRequired, snapshot]);
+
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   useEffect(() => setCollapsed(defaultCollapsed), [defaultCollapsed]);
   const { status: tallyStatus, companyName: tallyCompanyName } = useTallyIndicator();
-  const userRowRef = useRef<HTMLDivElement>(null);
+
 
   const displayUser: UserInfo = user ?? (snapshot ? {name:snapshot.member.display_name,email:snapshot.member.email} : {
     name: "Admin",
@@ -229,7 +229,7 @@ export function DashboardSidebar({ user, defaultCollapsed = false }: DashboardSi
       </div>
 
       {/* ── USER ROW (opens popover) ── */}
-      <div className={styles.userRowWrapper} ref={userRowRef}>
+      <div className={styles.userRowWrapper}>
         {/* Logout Popover */}
         {popoverOpen && (
           <>

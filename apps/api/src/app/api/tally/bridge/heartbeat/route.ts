@@ -344,23 +344,23 @@ export async function POST(request: Request) {
       throw updateError;
     }
 
-    try {
-      await automaticallyLinkObservedActiveCompanies({
+    let datasetStatus: { accepted: number; rejected: number; errorCode: string | null } | undefined;
+    const postUpdateTasks: Promise<unknown>[] = [
+      automaticallyLinkObservedActiveCompanies({
         db: supabase,
         organizationId: connection.organization_id!,
         connectionId: connection.id,
         installationId: connection.installation_id!,
         companies: companies as Array<Record<string, unknown>>,
         now,
-      });
-    } catch (linkError) {
-      console.error("Automatic active-company linking failed after heartbeat was accepted:", {
-        connectionId: connection.id,
-        error: linkError,
-      });
-    }
+      }).catch((linkError) => {
+        console.error("Automatic active-company linking failed after heartbeat was accepted:", {
+          connectionId: connection.id,
+          error: linkError,
+        });
+      }),
+    ];
 
-    let datasetStatus: { accepted: number; rejected: number; errorCode: string | null } | undefined;
     if (protocolVersion >= 1 && Array.isArray((agentStatus as Record<string, unknown>).datasets)) {
       const statusRecord = agentStatus as Record<string, unknown>;
       const canonical = canonicalAgentDatasetRows({
@@ -373,19 +373,26 @@ export async function POST(request: Request) {
       });
       datasetStatus = { accepted: canonical.rows.length, rejected: canonical.rejected, errorCode: null };
       if (canonical.rows.length) {
-        const { error: datasetError } = await supabase.from("tally_agent_datasets").upsert(canonical.rows, {
-          onConflict: "organization_id,connection_id,installation_id,company_guid,financial_year",
-        });
-        if (datasetError) {
-          datasetStatus.errorCode = "AGENT_DATASET_STATUS_WRITE_FAILED";
-          console.error("Agent dataset status write failed after heartbeat was accepted:", {
-            connectionId: connection.id,
-            code: datasetError.code,
-            message: datasetError.message,
-          });
-        }
+        postUpdateTasks.push(
+          Promise.resolve(
+            supabase.from("tally_agent_datasets").upsert(canonical.rows, {
+              onConflict: "organization_id,connection_id,installation_id,company_guid,financial_year",
+            })
+          ).then(({ error: datasetError }) => {
+            if (datasetError) {
+              datasetStatus!.errorCode = "AGENT_DATASET_STATUS_WRITE_FAILED";
+              console.error("Agent dataset status write failed after heartbeat was accepted:", {
+                connectionId: connection.id,
+                code: datasetError.code,
+                message: datasetError.message,
+              });
+            }
+          })
+        );
       }
     }
+
+    await Promise.all(postUpdateTasks);
 
     if (heartbeatStateChanged) {
       const { error: eventError } = await supabase.from("tally_connection_events").insert({

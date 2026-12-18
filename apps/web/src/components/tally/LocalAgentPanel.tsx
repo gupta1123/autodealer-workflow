@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Loader2, RefreshCw } from "lucide-react";
 import { apiFetch } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
@@ -34,21 +34,52 @@ export function LocalAgentPanel({ connectionId, companyName, tallyLive = true }:
   const [message, setMessage] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [checkedAt, setCheckedAt] = useState(() => Date.now());
+  const inFlightRef = useRef(false);
+  const controllerRef = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
-    const response = await apiFetch(`/api/tally/connections/${connectionId}/agent-status`, { cache: "no-store" });
-    const next = await response.json().catch(() => ({})) as AgentPayload;
-    if (!response.ok) throw new Error(next.error || "Could not load Tally data status.");
-    setPayload(next);
-    setLoadError(null);
-    setCheckedAt(Date.now());
+    if (inFlightRef.current) return;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    inFlightRef.current = true;
+    try {
+      const response = await apiFetch(`/api/tally/connections/${connectionId}/agent-status`, { cache: "no-store", signal: controller.signal });
+      const next = await response.json().catch(() => ({})) as AgentPayload;
+      if (controller.signal.aborted) return;
+      if (!response.ok) throw new Error(next.error || "Could not load Tally data status.");
+      const serverDateMs = Date.parse(response.headers.get("date") || "");
+      setPayload(next);
+      setLoadError(null);
+      setCheckedAt(Number.isFinite(serverDateMs) ? serverDateMs : Date.now());
+    } finally {
+      if (controllerRef.current === controller) {
+        inFlightRef.current = false;
+      }
+    }
   }, [connectionId]);
+  const hasActiveJob = Boolean(payload.agent?.status?.activeJob);
   useEffect(() => {
-    void refresh().catch((error) => setLoadError(error.message));
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refresh().catch(() => {});
-    }, 10_000);
-    return () => window.clearInterval(timer);
+    setPayload({});
+    setLoadError(null);
+    void refresh().catch((error) => {
+      if (error?.name !== "AbortError") setLoadError(error.message);
+    });
+    return () => {
+      controllerRef.current?.abort();
+      inFlightRef.current = false;
+    };
   }, [refresh]);
+  useEffect(() => {
+    const intervalMs = hasActiveJob ? 5_000 : 15_000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refresh().catch((error) => {
+          if (error?.name !== "AbortError") setLoadError(error instanceof Error ? error.message : "Could not load Tally data status.");
+        });
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [refresh, hasActiveJob]);
   useEffect(() => {
     if (!message || busy) return;
     const timer = window.setTimeout(() => setMessage(null), 8_000);

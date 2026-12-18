@@ -775,10 +775,9 @@ export function TallyPrimeDashboard({ initialView = "home" }: TallyPrimeDashboar
 
   useEffect(() => {
     if (!selectedConnectionId || selectedConnection?.revoked) return;
-    void refreshStatus(selectedConnectionId);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refreshStatus(selectedConnectionId);
-    }, 15_000);
+    }, 20_000);
     const onVisible = () => {
       if (document.visibilityState === "visible") void refreshStatus(selectedConnectionId);
     };
@@ -788,7 +787,7 @@ export function TallyPrimeDashboard({ initialView = "home" }: TallyPrimeDashboar
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [refreshStatus, selectedConnectionId,selectedConnection?.revoked]);
+  }, [refreshStatus, selectedConnectionId, selectedConnection?.revoked]);
 
   useEffect(() => {
     if (!selectedConnection?.id) return;
@@ -797,24 +796,6 @@ export function TallyPrimeDashboard({ initialView = "home" }: TallyPrimeDashboar
       selectedConnection.id,
     );
   }, [selectedConnection?.id]);
-
-  useEffect(() => {
-    if (
-      !selectedConnection?.id ||
-      !selectedConnection.bridgeConnected ||
-      !selectedConnection.bridgeMachineId
-    ) {
-      return;
-    }
-    const key = `${EXPECTED_MACHINE_STORAGE_PREFIX}${selectedConnection.id}`;
-    if (!window.localStorage.getItem(key)) {
-      window.localStorage.setItem(key, selectedConnection.bridgeMachineId);
-    }
-  }, [
-    selectedConnection?.bridgeConnected,
-    selectedConnection?.bridgeMachineId,
-    selectedConnection?.id,
-  ]);
 
   useEffect(() => {
     if (

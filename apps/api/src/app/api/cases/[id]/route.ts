@@ -434,9 +434,36 @@ async function GETHandler(
       return jsonWithCors(request, { error: "Unauthorized" }, { status: 401 });
     }
 
-    const accessPredicate=await listAccessPredicate(request,user.id,"purchases.view");
+    const includeMarkdown = new URL(request.url).searchParams.get("includeMarkdown") !== "0";
     const supabase = createSupabaseAdminClient();
-    const fieldConfiguration = await getPersistedPacketFieldConfiguration(process.env.TEAM_ACCESS_ENFORCEMENT==='true'?(await requireAccessContext(request)).organizationId:undefined);
+    const [
+      accessPredicate,
+      fieldConfiguration,
+      filesResult,
+      docsResult,
+      mismatches,
+    ] = await Promise.all([
+      listAccessPredicate(request, user.id, "purchases.view"),
+      (async () =>
+        getPersistedPacketFieldConfiguration(
+          process.env.TEAM_ACCESS_ENFORCEMENT === "true"
+            ? (await requireAccessContext(request)).organizationId
+            : undefined
+        ))(),
+      supabase
+        .from("packet_case_files")
+        .select("id, original_name, storage_bucket, storage_path, mime_type, size_bytes, created_at")
+        .eq("case_id", id)
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("packet_documents")
+        .select(
+          "id, client_document_id, source_file_name, source_hint, document_type, title, page_count, extracted_fields, markdown, created_at"
+        )
+        .eq("case_id", id)
+        .order("created_at", { ascending: true }),
+      fetchCaseMismatches(supabase, id),
+    ]);
 
     let caseRow:
       | {
@@ -503,22 +530,8 @@ async function GETHandler(
       };
     }
 
-    const [{ data: files, error: filesError }, { data: documents, error: docsError }, mismatches] =
-      await Promise.all([
-        supabase
-          .from("packet_case_files")
-          .select("id, original_name, storage_bucket, storage_path, mime_type, size_bytes, created_at")
-          .eq("case_id", id)
-          .order("created_at", { ascending: true }),
-        supabase
-          .from("packet_documents")
-          .select(
-            "id, client_document_id, source_file_name, source_hint, document_type, title, page_count, extracted_fields, markdown, created_at"
-          )
-          .eq("case_id", id)
-          .order("created_at", { ascending: true }),
-        fetchCaseMismatches(supabase, id),
-      ]);
+    const { data: files, error: filesError } = filesResult;
+    const { data: documents, error: docsError } = docsResult;
 
     if (filesError) throw filesError;
     if (docsError) throw docsError;
@@ -535,11 +548,6 @@ async function GETHandler(
     }));
 
     const orderedDocuments = sortCaseDocuments((documents ?? []) as CaseDocumentRow[]);
-    const caseSummaryDocuments = enrichDocumentsWithPacketGstTaxContext(
-      orderedDocuments.map((document) =>
-        mapDocumentRowForCaseSummary(document, fieldConfiguration)
-      )
-    );
     const sanitizedCaseDocuments = enrichDocumentsWithPacketGstTaxContext(orderedDocuments.map((document) => {
       const lineItems = readStoredLineItems(document.extracted_fields);
       const extractedFields = sanitizeExtractedFields(
@@ -563,6 +571,7 @@ async function GETHandler(
         sourceHint: document.source_hint || document.source_file_name || undefined,
       };
     }));
+    const caseSummaryDocuments = sanitizedCaseDocuments;
     const evidencePages = orderedDocuments.map(d => ({type:d.document_type, fields:(d.extracted_fields || {}) as Record<string,unknown>, markdown:d.markdown}));
     const sanitizedDocuments = sanitizedCaseDocuments.map((document, index) => {
       const row = orderedDocuments[index];
@@ -579,7 +588,7 @@ async function GETHandler(
           Object.entries(((row.extracted_fields as Record<string, unknown>)?.__manualCorrections || {}) as Record<string,{value:string}>).map(([key, entry])=>[key,entry.value])
         )}, fieldConfiguration),
         lineItems: document.lineItems,
-        markdown: row.markdown,
+        markdown: includeMarkdown ? row.markdown : "",
         createdAt: row.created_at,
       };
     });
@@ -647,6 +656,7 @@ async function DELETEHandler(
     await requireLegacyPermission(request, mode === "hard" ? "purchases.delete" : "purchases.recycle");
 
     const supabase = createSupabaseAdminClient();
+    const accessPredicate = await listAccessPredicate(request, user.id, 'purchases.view');
 
     if (mode === "hard") {
       let canHardDeleteWithColumn = true;
@@ -658,7 +668,7 @@ async function DELETEHandler(
             "id, slug, display_name, buyer_name, po_number, invoice_number, status, risk_score, upload_count, document_count, mismatch_count, created_at, processing_meta, deleted_at"
           )
           .eq("id", id)
-          .or(await listAccessPredicate(request, user.id, 'purchases.view'))
+          .or(accessPredicate)
           .not("deleted_at", "is", null)
           .single();
         if (result.error) throw result.error;
@@ -678,7 +688,7 @@ async function DELETEHandler(
             "id, slug, display_name, buyer_name, po_number, invoice_number, status, risk_score, upload_count, document_count, mismatch_count, created_at, processing_meta"
           )
           .eq("id", id)
-          .or(await listAccessPredicate(request, user.id, 'purchases.view'))
+          .or(accessPredicate)
           .single();
         if (fallback.error) {
           if (fallback.error.code === "PGRST116") {
@@ -720,7 +730,7 @@ async function DELETEHandler(
         .from("packet_cases")
         .delete()
         .eq("id", id)
-        .or(await listAccessPredicate(request, user.id, 'purchases.view'));
+        .or(accessPredicate);
       if (canHardDeleteWithColumn) {
         deletion = deletion.not("deleted_at", "is", null);
       }

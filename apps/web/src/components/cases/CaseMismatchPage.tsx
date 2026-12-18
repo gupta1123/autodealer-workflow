@@ -797,7 +797,7 @@ export function CaseMismatchPage({ caseId }: { caseId: string }) {
   useEffect(() => {
     let active = true;
 
-    fetchCaseDetail(caseId)
+    fetchCaseDetail(caseId, { includeMarkdown: false })
       .then((payload) => {
         if (!active) return;
         setDetail(payload);
@@ -984,15 +984,35 @@ export function CaseMismatchPage({ caseId }: { caseId: string }) {
     setSelectedMismatchIds(new Set());
   }
 
+  const mismatchEvidenceById = useMemo(
+    () =>
+      new Map(
+        visibleMismatches.map((mismatch) => [
+          mismatch.id,
+          buildMismatchEvidence(mismatch, documentLookup),
+        ])
+      ),
+    [visibleMismatches, documentLookup]
+  );
+
   async function handleMismatchDecisionFor(mismatch: MismatchRecord, decision: MismatchDecision) {
     if (!detail) return;
 
     try {
       setDecisionStatus("updating");
       setDecisionError(null);
-      await updateCaseMismatchDecision(caseId, mismatch.id, decision);
-      const refreshed = await fetchCaseDetail(caseId);
-      setDetail(refreshed);
+      const updated = await updateCaseMismatchDecision(caseId, mismatch.id, decision);
+      setDetail((current) =>
+        current
+          ? {
+              ...current,
+              case: { ...current.case, status: updated.caseStatus },
+              mismatches: current.mismatches.map((item) =>
+                item.id === updated.mismatch.id ? { ...item, ...updated.mismatch } : item
+              ),
+            }
+          : current
+      );
       setSelectedMismatchIds((current) => {
         const next = new Set(current);
         next.delete(mismatch.id);
@@ -1020,9 +1040,20 @@ export function CaseMismatchPage({ caseId }: { caseId: string }) {
     try {
       setDecisionStatus("updating");
       setDecisionError(null);
-      await updateCaseMismatchDecisions(caseId, selectedPendingMismatchIds, decision);
-      const refreshed = await fetchCaseDetail(caseId);
-      setDetail(refreshed);
+      const updated = await updateCaseMismatchDecisions(caseId, selectedPendingMismatchIds, decision);
+      const updatedById = new Map(updated.mismatches.map((item) => [item.id, item]));
+      setDetail((current) =>
+        current
+          ? {
+              ...current,
+              case: { ...current.case, status: updated.caseStatus },
+              mismatches: current.mismatches.map((item) => {
+                const patch = updatedById.get(item.id);
+                return patch ? { ...item, ...patch } : item;
+              }),
+            }
+          : current
+      );
       setSelectedMismatchIds(new Set());
       setDecisionStatus("idle");
     } catch (decisionFailure) {
@@ -1424,7 +1455,7 @@ export function CaseMismatchPage({ caseId }: { caseId: string }) {
                                 const isPending = mismatch.resolutionStatus === "pending";
                                 const isSelected = selectedMismatchIds.has(mismatch.id);
                                 const itemLabel = isLineItemMismatchField(mismatch.fieldName) ? getLineItemLabel(mismatch) : null;
-                                const mismatchEvidence = buildMismatchEvidence(mismatch, documentLookup);
+                                const mismatchEvidence = mismatchEvidenceById.get(mismatch.id) ?? buildMismatchEvidence(mismatch, documentLookup);
                                 const issueLabel = getIssueDisplayTitle(mismatch, mismatchEvidence);
                                 const issueDetail = getIssueListDetail(mismatch, mismatchEvidence);
 

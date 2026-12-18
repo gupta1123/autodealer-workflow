@@ -5,7 +5,6 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import ReactMarkdown from "react-markdown";
 import { PageHeader } from "@/components/dashboard/PageHeader";
 import {
   Card,
@@ -518,43 +517,12 @@ export function WorkspacePage() {
   const [batchStarted, setBatchStarted] = useState(false);
 
   const cameraSessionRef = useRef(createCameraSessionStamp());
+  const cameraRequestIdRef = useRef(0);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const cameraFallbackInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
 
-  const docs = documents.length ? documents : DUMMY_DOCS;
-  const docTitleLookup = useMemo(() => new Map(docs.map((doc) => [doc.id, doc])), [docs]);
-  const showAiMismatches = pipelineMismatches.length > 0;
-
-  const { byField, allMismatches, paymentGap, risk } = useMismatchReport(docs, comparisonOptions);
-
-  const activeDoc = activeDocId ? docs.find((d) => d.id === activeDocId) : undefined;
-  const activeDocFieldDefinitions = useMemo(
-    () => (activeDoc ? getDocumentFieldDefinitions(activeDoc) : []),
-    [activeDoc]
-  );
-  const comparisonFieldDefinitions = useMemo(() => getComparisonFieldDefinitions(docs), [docs]);
-
-  const activeDocIndex = useMemo(() => {
-    if (!activeDoc) return -1;
-    return docs.findIndex((d) => d.id === activeDoc.id);
-  }, [activeDoc, docs]);
-
-  const activeFileUrl = useMemo(() => {
-    if (activeDocIndex === -1 || documents.length === 0) return null;
-    const upload = queuedUploads[activeDocIndex];
-    const file = upload ? getQueuedUploadPrimaryFile(upload) : undefined;
-    if (file) {
-      return URL.createObjectURL(file);
-    }
-    return null;
-  }, [activeDocIndex, queuedUploads, documents]);
-  const activeUpload = activeDocIndex >= 0 ? queuedUploads[activeDocIndex] : undefined;
-  const activeUploadFile = activeUpload ? getQueuedUploadPrimaryFile(activeUpload) : undefined;
-  const activeSourceFileType = activeUploadFile?.type;
-  const activeSourceFileLabel = getSourceFileLabel(activeSourceFileType, activeDoc?.sourceHint);
-  const activeSourceIsImage = isImageSource(activeSourceFileType, activeDoc?.sourceHint);
   const imagePreviewUrls = useMemo(() => {
     const urls = new Map<string, string[]>();
 
@@ -579,36 +547,6 @@ export function WorkspacePage() {
     : undefined;
   const imagePreviewPageUrls = imagePreviewUpload ? imagePreviewUrls.get(imagePreviewUpload.id) ?? [] : [];
 
-  const activeMismatch = useMemo(() => {
-    if (!activeMismatchId) return null;
-    if (showAiMismatches) {
-      return pipelineMismatches.find((m) => m.id === activeMismatchId);
-    }
-    const nonAi = allMismatches.find((m) => m.field === activeMismatchId);
-    if (nonAi) {
-      return {
-        ...nonAi,
-        id: nonAi.field,
-        values: Array.isArray(nonAi.values) ? nonAi.values : [],
-      };
-    }
-    return null;
-  }, [activeMismatchId, pipelineMismatches, allMismatches, showAiMismatches]);
-
-  useEffect(() => {
-    if (showAiMismatches && pipelineMismatches.length > 0) {
-      setActiveMismatchId(pipelineMismatches[0].id);
-    } else if (allMismatches.length > 0) {
-      setActiveMismatchId(allMismatches[0].field);
-    } else {
-      setActiveMismatchId(null);
-    }
-  }, [pipelineMismatches, allMismatches, showAiMismatches]);
-
-  const caseSummary = useMemo(
-    () => summarizeCase(documents.length ? documents : docs, pipelineMismatches), [documents, docs, pipelineMismatches]
-  );
-  const caseName = caseSummary.displayName;
   const hasUploads = queuedUploads.length > 0;
   const queuedUploadLabel = `${queuedUploads.length} document${queuedUploads.length === 1 ? "" : "s"}`;
   const renderWithSidebar = (content: React.ReactNode) => <AppShell>{content}</AppShell>;
@@ -668,6 +606,7 @@ export function WorkspacePage() {
   };
 
   const closeCameraCapture = () => {
+    cameraRequestIdRef.current += 1;
     stopCameraStream();
     setCameraStream(null);
     setCameraOpen(false);
@@ -759,6 +698,7 @@ export function WorkspacePage() {
       return;
     }
 
+    const requestId = ++cameraRequestIdRef.current;
     try {
       setCameraOpen(true);
       setCameraStatus("opening");
@@ -768,9 +708,14 @@ export function WorkspacePage() {
           facingMode: { ideal: "environment" },
         },
       });
+      if (cameraRequestIdRef.current !== requestId) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       setCameraStream(stream);
       setCameraStatus("ready");
     } catch (error) {
+      if (cameraRequestIdRef.current !== requestId) return;
       setCameraOpen(false);
       setCameraStatus("idle");
       setCameraError(error instanceof Error ? error.message : "Camera is not available on this device.");
@@ -1351,13 +1296,10 @@ export function WorkspacePage() {
   }, [cameraOpen, cameraStream]);
 
   useEffect(() => {
-    if (activeFileUrl) {
-      const url = activeFileUrl;
-      return () => {
-        URL.revokeObjectURL(url);
-      };
-    }
-  }, [activeFileUrl]);
+    return () => {
+      cameraRequestIdRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -2018,12 +1960,5 @@ export function WorkspacePage() {
     );
   }
 
-  // Safety check for activeDoc
-  if (!activeDoc) {
-    return renderWithSidebar(
-      <section className="flex min-h-[calc(100vh-2rem)] items-center justify-center bg-[#f7f7f5]">
-        <p className="text-[#8a7f72] font-medium">No document selected</p>
-      </section>
-    );
-  }
+  return null;
 }
