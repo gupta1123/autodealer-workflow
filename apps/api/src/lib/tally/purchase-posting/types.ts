@@ -367,7 +367,7 @@ export function sum(values: Array<number | null>) {
 
 export function materialFromHsn(hsnValue: string) {
   const hsn = normalizeHsn(hsnValue);
-  if (hsn.startsWith("7204")) return { material: "ms_scrap" as const, label: "MS Scrap", suggestedStockItem: "M S Scrap & Sponge Iron" };
+  if (hsn.startsWith("7204") || hsn === "73063090") return { material: "ms_scrap" as const, label: "MS Scrap", suggestedStockItem: "M S Scrap & Sponge Iron" };
   if (hsn === "72031000") return { material: "sponge_iron" as const, label: "Sponge Iron", suggestedStockItem: "M S Scrap & Sponge Iron" };
   return { material: "unknown" as const, label: "Manual selection required", suggestedStockItem: "" };
 }

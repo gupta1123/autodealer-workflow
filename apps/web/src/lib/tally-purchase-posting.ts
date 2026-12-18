@@ -775,6 +775,20 @@ export function withSelectedLiveMasters(
   };
 }
 
+function friendlyResponseError(status: number, payload: Record<string, unknown>, raw: string, fallback: string) {
+  if (typeof payload.error === "string" && payload.error.trim()) {
+    return payload.error.trim();
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /<(!doctype|html|head|body|iframe)\b/i.test(trimmed)) {
+    if (status >= 500 || status === 502 || status === 503 || status === 504) {
+      return "The server is temporarily unavailable or restarting. Please try again in a few seconds.";
+    }
+    return fallback;
+  }
+  return trimmed.slice(0, 300);
+}
+
 async function readResponse(response: Response, fallback: string) {
   const raw = await response.text();
   let payload: Record<string, unknown> = {};
@@ -784,7 +798,7 @@ async function readResponse(response: Response, fallback: string) {
     payload = {};
   }
   if (!response.ok) {
-    const error = new Error(typeof payload.error === "string" ? payload.error : raw || fallback) as Error & { status?: number };
+    const error = new Error(friendlyResponseError(response.status, payload, raw, fallback)) as Error & { status?: number };
     error.status = response.status;
     throw error;
   }
@@ -961,7 +975,7 @@ export async function matchTallyPurchaseSupplierLedger(
     payload = {};
   }
   if (!response.ok) {
-    throw new Error(typeof payload.error === "string" ? payload.error : raw || "Failed to match the supplier ledger.");
+    throw new Error(friendlyResponseError(response.status, payload, raw, "Failed to match the supplier ledger."));
   }
   return (payload as { supplierLedgerMatch: SupplierLedgerMatch }).supplierLedgerMatch;
 }
@@ -984,7 +998,7 @@ export async function matchTallyPurchaseLineMasters(
   let payload: Record<string, unknown> = {};
   try { payload = raw ? JSON.parse(raw) as Record<string, unknown> : {}; } catch { payload = {}; }
   if (!response.ok) {
-    throw new Error(typeof payload.error === "string" ? payload.error : raw || "Failed to match Purchase masters.");
+    throw new Error(friendlyResponseError(response.status, payload, raw, "Failed to match Purchase masters."));
   }
   return ((payload as { lineMasterMatches?: PurchaseLineMasterSuggestion[] }).lineMasterMatches ?? []);
 }
@@ -1004,7 +1018,7 @@ export async function queueTallyMasterRefresh(connectionId: string, companyName:
   let payload: Record<string, unknown> = {};
   try { payload = raw ? JSON.parse(raw) as Record<string, unknown> : {}; } catch { payload = {}; }
   if (!response.ok) {
-    throw new Error(typeof payload.error === "string" ? payload.error : raw || "Failed to refresh Tally masters.");
+    throw new Error(friendlyResponseError(response.status, payload, raw, "Failed to refresh Tally masters."));
   }
   return payload;
 }
