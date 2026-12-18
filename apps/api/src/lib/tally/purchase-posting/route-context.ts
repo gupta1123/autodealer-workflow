@@ -513,6 +513,83 @@ export async function prepareContext(context: LoadedContext, ownerUserId: string
   return { prepared: prepareLoadedContext(context, savedReview, duplicateExists), duplicate, duplicateExists };
 }
 
+export async function hydrateLockedReviewFromCommand(
+  context: LoadedContext,
+  review: PurchasePostingReview | null
+): Promise<PurchasePostingReview | null> {
+  if (!review || !context.posting || !isPostingLocked(context.posting.status) || !context.posting.command_id) {
+    return review;
+  }
+  const { data, error } = await context.supabase
+    .from("tally_bridge_commands")
+    .select("payload")
+    .eq("id", context.posting.command_id)
+    .maybeSingle();
+  if (error || !data?.payload || typeof data.payload !== "object") {
+    return review;
+  }
+  const payload = data.payload as Record<string, unknown>;
+  const pick = (current: string | undefined, fallback: unknown) =>
+    current && current.trim() ? current : typeof fallback === "string" && fallback.trim() ? fallback.trim() : (current ?? "");
+
+  const ledgers = recordValue(payload.ledgers) ?? {};
+  const ledgerName = (key: string) => {
+    const entry = recordValue(ledgers[key]);
+    return typeof entry?.name === "string" ? entry.name : "";
+  };
+  const charges = Array.isArray(payload.charges) ? payload.charges : [];
+  const chargeName = (kind: string) => {
+    const match = charges.find((entry) => recordValue(entry)?.kind === kind);
+    const name = recordValue(match)?.name;
+    return typeof name === "string" ? name : "";
+  };
+  const withholdings = Array.isArray(payload.withholdings) ? payload.withholdings : [];
+  const withholdingName = (kind: string) => {
+    const match = withholdings.find((entry) => recordValue(entry)?.kind === kind);
+    const name = recordValue(match)?.name;
+    return typeof name === "string" ? name : "";
+  };
+
+  const payloadItems = Array.isArray(payload.items) ? payload.items : [];
+  const itemByLineId = new Map<string, Record<string, unknown>>();
+  for (const rawItem of payloadItems) {
+    const rec = recordValue(rawItem);
+    if (rec && typeof rec.lineId === "string" && rec.lineId.trim()) {
+      itemByLineId.set(rec.lineId.trim(), rec);
+    }
+  }
+
+  return {
+    ...review,
+    voucherDate: pick(review.voucherDate, payload.voucherDate),
+    narration: pick(review.narration, payload.narration),
+    supplierLedgerName: pick(review.supplierLedgerName, payload.supplierLedgerName),
+    cgstLedgerName: pick(review.cgstLedgerName, ledgerName("cgst") || chargeName("cgst")),
+    sgstLedgerName: pick(review.sgstLedgerName, ledgerName("sgst") || chargeName("sgst")),
+    igstLedgerName: pick(review.igstLedgerName, ledgerName("igst") || chargeName("igst")),
+    freightLedgerName: pick(review.freightLedgerName, chargeName("freight")),
+    roundOffLedgerName: pick(review.roundOffLedgerName, ledgerName("roundOff")),
+    tcsLedgerName: pick(review.tcsLedgerName, ledgerName("tcs")),
+    tdsLedgerName: pick(review.tdsLedgerName, ledgerName("tds")),
+    tds194qLedgerName: pick(review.tds194qLedgerName, withholdingName("tds_194q")),
+    transportTdsLedgerName: pick(review.transportTdsLedgerName, withholdingName("transport_tds")),
+    cgstTdsLedgerName: pick(review.cgstTdsLedgerName, withholdingName("cgst_tds")),
+    sgstTdsLedgerName: pick(review.sgstTdsLedgerName, withholdingName("sgst_tds")),
+    igstTdsLedgerName: pick(review.igstTdsLedgerName, withholdingName("igst_tds")),
+    lines: review.lines.map((line, index) => {
+      const postedItem = itemByLineId.get(line.lineId) ?? recordValue(payloadItems[index]);
+      if (!postedItem) return line;
+      return {
+        ...line,
+        stockItemName: pick(line.stockItemName, postedItem.stockItemName),
+        purchaseLedgerName: pick(line.purchaseLedgerName, postedItem.purchaseLedgerName),
+        godownName: pick(line.godownName, postedItem.godownName),
+        batchName: pick(line.batchName, postedItem.batchName),
+      };
+    }),
+  };
+}
+
 function masterOption(m: PurchasePostingMasterInput) {
   const raw = m.raw_payload ?? {};
   const bal = raw.closingBalance === null || raw.closingBalance === undefined ? Number.NaN : Number(raw.closingBalance);

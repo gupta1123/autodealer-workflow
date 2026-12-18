@@ -17,6 +17,7 @@ import {
 import {
   getSourceFile,
   handlePurchaseRouteError,
+  hydrateLockedReviewFromCommand,
   isPostingLocked,
   loadContext,
   normalizeCompanyName,
@@ -96,7 +97,8 @@ async function GETHandler(request: Request, contextParam: { params: Promise<{ id
     const sp = new URL(request.url).searchParams;
     const context = await loadContext(request, id, user.id, sp.get("connectionId"), sp.get("companyName"), undefined, { loadMappings: false });
     const { prepared } = await prepareContext(context, user.id, asSavedReview(context.posting?.review_patch), { checkDuplicate: false });
-    return jsonWithCors(request, responseBody(context, prepared));
+    const hydratedReview = await hydrateLockedReviewFromCommand(context, prepared.review);
+    return jsonWithCors(request, responseBody(context, hydratedReview === prepared.review ? prepared : { ...prepared, review: hydratedReview }));
   } catch (error) {
     return handlePurchaseRouteError(request, "GET", error);
   }

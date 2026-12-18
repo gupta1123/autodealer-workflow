@@ -254,7 +254,7 @@ export const MasterCombobox = memo(function MasterCombobox({
             } flex h-auto items-center justify-between text-left ${
               compact ? "min-h-8 gap-2 py-1.5" : "min-h-10 gap-3 py-2"
             } ${
-              issues?.length || (value && !selected)
+              issues?.length || (!disabled && value && !selected)
                 ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
                 : ""
             }`}
