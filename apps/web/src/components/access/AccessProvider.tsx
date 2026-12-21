@@ -36,6 +36,9 @@ function AccessPasswordRedirectGuard({ passwordRequired }: { passwordRequired: b
 }
 
 const FOCUS_REFRESH_THROTTLE_MS = 10_000;
+const ACCESS_FETCH_TIMEOUT_MS = 15_000;
+const INITIAL_RETRY_DELAYS_MS = [1_500, 3_000, 5_000];
+const ERROR_RECOVERY_RETRY_MS = 10_000;
 
 export function AccessProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<AccessSnapshot | null>(null);
@@ -45,6 +48,7 @@ export function AccessProvider({ children }: { children: ReactNode }) {
   const [organizations, setOrganizations] = useState<State['organizations']>([]);
   const running = useRef(false), generation = useRef(0), revision = useRef(''), available = useRef(false), live = useRef(false);
   const lastFetchedAt = useRef(0);
+  const initialRetryCount = useRef(0);
   const waiting = useRef<Array<()=>void>>([]);
   const mounted = useRef(true);
   const currentRevision = useRef(0);
@@ -55,6 +59,7 @@ export function AccessProvider({ children }: { children: ReactNode }) {
   }, []);
   const runRefresh = useCallback(async (options?: { forceNew?: boolean }) => {
     const forceNew = options?.forceNew === true;
+    if (forceNew) initialRetryCount.current = 0;
     if (running.current) {
       // Only explicit mutations (org switch, auth change, direct refresh() calls)
       // need to supersede an in-flight read; background focus/timer polls coalesce.
@@ -63,19 +68,47 @@ export function AccessProvider({ children }: { children: ReactNode }) {
     }
     running.current = true; const version = generation.current;
     clearTimeout(retry.current);
-    // A background re-check that times out or hits a server error keeps the access
-    // already shown and tries again; only a real answer (401/403/404) takes it away.
-    const keepAndRetry = () => {
-      if (!revision.current) return false;
-      retry.current = setTimeout(() => { if (mounted.current && document.visibilityState === 'visible') void runRefresh(); }, 5000);
-      return true;
+    let deferLoadingClear = false;
+    // A transient timeout, network glitch, or 5xx server restart keeps any
+    // already-verified access on screen and retries automatically. On initial
+    // load (no snapshot yet), retry several times with short backoff before
+    // surfacing an error — and keep auto-recovering in the background afterward.
+    const scheduleTransientRetry = () => {
+      if (revision.current) {
+        retry.current = setTimeout(() => { if (mounted.current && document.visibilityState === 'visible') void runRefresh(); }, 5000);
+        return true;
+      }
+      const attempt = initialRetryCount.current;
+      if (attempt < INITIAL_RETRY_DELAYS_MS.length) {
+        initialRetryCount.current = attempt + 1;
+        deferLoadingClear = true;
+        retry.current = setTimeout(() => { if (mounted.current) void runRefresh(); }, INITIAL_RETRY_DELAYS_MS[attempt]);
+        return true;
+      }
+      retry.current = setTimeout(() => { if (mounted.current && document.visibilityState === 'visible') void runRefresh(); }, ERROR_RECOVERY_RETRY_MS);
+      return false;
     };
     try {
-      const response = await apiFetch('/api/access/me', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
-      if (!response.ok && ![401, 403, 404].includes(response.status) && keepAndRetry()) return;
-      const data = await response.json();
+      const response = await apiFetch('/api/access/me', { cache: 'no-store', signal: AbortSignal.timeout(ACCESS_FETCH_TIMEOUT_MS) });
+      if (!response.ok && ![401, 403, 404].includes(response.status)) {
+        if (version !== generation.current) return;
+        if (scheduleTransientRetry()) return;
+        available.current = response.status !== 503;
+        invalidate();
+        setSnapshot(null);
+        setOrganizations(prev => prev.length ? [] : prev);
+        setError('Could not verify access. Try again.');
+        return;
+      }
+      const data = await response.json().catch(() => null);
       if (version !== generation.current) return;
+      if (!data || typeof data !== 'object') {
+        if (scheduleTransientRetry()) return;
+        invalidate(); setSnapshot(null); setError('Could not verify access. Try again.');
+        return;
+      }
       lastFetchedAt.current = Date.now();
+      initialRetryCount.current = 0;
       if(data.sharingEnabled||data.enforcementRequired)setEnforcementRequired(true);
       if (!response.ok) {
         available.current = response.status !== 503;
@@ -96,27 +129,34 @@ export function AccessProvider({ children }: { children: ReactNode }) {
       revision.current = key; currentRevision.current = data.revision;
       setSnapshot(previous => previous && unchanged ? previous : data);
     } catch {
-      if (version === generation.current && !keepAndRetry()) { invalidate(); setSnapshot(null); setError('Could not verify access. Try again.'); }
+      if (version === generation.current && !scheduleTransientRetry()) { invalidate(); setSnapshot(null); setError('Could not verify access. Try again.'); }
     } finally {
       running.current = false;
       if (version === generation.current || !mounted.current) {
-        if(mounted.current)setLoading(false);
+        if (mounted.current && !deferLoadingClear) setLoading(false);
         for(const resolve of waiting.current.splice(0))resolve();
       } else void runRefresh();
     }
   }, [invalidate]);
-  const refresh = useCallback(() => runRefresh({ forceNew: true }), [runRefresh]);
+  const refresh = useCallback(() => { setLoading(true); setError(null); return runRefresh({ forceNew: true }); }, [runRefresh]);
   useEffect(() => {
     mounted.current=true;
     void runRefresh();
     const onFocus = () => {
       if (document.visibilityState !== 'visible') return;
-      if (Date.now() - lastFetchedAt.current < FOCUS_REFRESH_THROTTLE_MS) return;
+      if (revision.current && Date.now() - lastFetchedAt.current < FOCUS_REFRESH_THROTTLE_MS) return;
+      void runRefresh();
+    };
+    const onOnline = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!revision.current) initialRetryCount.current = 0;
       void runRefresh();
     };
     const onAccessChanged = () => { if (document.visibilityState === 'visible') void runRefresh({ forceNew: true }); };
-    const authChanged = () => { generation.current++; revision.current = ''; lastFetchedAt.current = 0; setSnapshot(null); setLoading(true); invalidate(); void runRefresh({ forceNew: true }); };
-    window.addEventListener('focus', onFocus); window.addEventListener('kalika-access-changed', onAccessChanged);
+    const authChanged = () => { generation.current++; revision.current = ''; lastFetchedAt.current = 0; initialRetryCount.current = 0; setSnapshot(null); setLoading(true); invalidate(); void runRefresh({ forceNew: true }); };
+    window.addEventListener('focus', onFocus); window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onFocus);
+    window.addEventListener('kalika-access-changed', onAccessChanged);
     window.addEventListener('kalika-auth-changed', authChanged);
     const timer = setInterval(() => {
       if (available.current && !live.current && document.visibilityState === 'visible') void runRefresh();
@@ -124,7 +164,9 @@ export function AccessProvider({ children }: { children: ReactNode }) {
     return () => {
       mounted.current=false;
       generation.current++; clearInterval(timer); clearTimeout(retry.current);
-      window.removeEventListener('focus', onFocus); window.removeEventListener('kalika-access-changed', onAccessChanged);
+      window.removeEventListener('focus', onFocus); window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onFocus);
+      window.removeEventListener('kalika-access-changed', onAccessChanged);
       window.removeEventListener('kalika-auth-changed', authChanged);
     };
   }, [runRefresh, invalidate]);
@@ -164,7 +206,7 @@ export function AccessProvider({ children }: { children: ReactNode }) {
   }, [org, user, passwordRequired, runRefresh]);
   const selectOrganization = useCallback((id: string) => {
     if (!organizations.some(o => o.id === id)) return;
-    generation.current++; lastFetchedAt.current = 0; sessionStorage.setItem('kalika-access-organization', id);
+    generation.current++; lastFetchedAt.current = 0; initialRetryCount.current = 0; sessionStorage.setItem('kalika-access-organization', id);
     setSnapshot(null); setLoading(true); invalidate(); void runRefresh({ forceNew: true });
   }, [organizations, runRefresh, invalidate]);
   const contextValue = useMemo<State>(

@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { waitForPacketRun } from "./wait-for-packet-run.mjs";
 
@@ -15,6 +16,8 @@ import {
 import {assertQueuedResource,QueuedAccessDenied} from '../src/lib/access/queued-authority.mjs';
 import {bankWorkerDataset,bankMasterQuery} from '../src/lib/access/bank-worker-scope.mjs';
 import sharp from "sharp";
+sharp.cache(false);
+sharp.concurrency(1);
 import { parseWithAnydoc } from "../src/lib/processing/anydoc-parser.ts";
 import { extractMarkdownBatches } from "./bank-statement-markdown-batches.mjs";
 import { deterministicTransactionsFromAnydoc } from "./bank-statement-deterministic.mjs";
@@ -68,8 +71,59 @@ const WORKER_POLL_INTERVAL_MS = Number(process.env.WORKER_POLL_INTERVAL_MS ?? 50
 const HEROKU_ROUTER_TIMEOUT_GRACE_MS = Number(process.env.HEROKU_ROUTER_TIMEOUT_GRACE_MS ?? 29_000);
 // The run route refreshes locked_at every 30 s, so a run silent for 3 min is really gone.
 const WORKER_STALE_RUNNING_JOB_MS = Number(process.env.WORKER_STALE_RUNNING_JOB_MS ?? 3 * 60_000);
-// Packet runs execute on the web dyno; the cap keeps a typo from flooding it.
+// Packet runs execute inside this worker dyno via a private loopback Next.js
+// runner when a production .next build is present (keeping web.1 free of PDF/AI
+// memory spikes); falls back to APP_BASE_URL in local dev without a build.
+const API_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WORKER_IN_PROCESS_PACKET_RUNNER = process.env.WORKER_IN_PROCESS_PACKET_RUNNER !== "false";
 const WORKER_PACKET_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.WORKER_PACKET_CONCURRENCY ?? 2) || 2));
+let localRunnerBaseUrl = null;
+let localRunnerServer = null;
+
+function resolveInternalApiBaseUrl() {
+  return localRunnerBaseUrl || APP_BASE_URL;
+}
+
+async function startLocalInternalRunner() {
+  if (!WORKER_IN_PROCESS_PACKET_RUNNER) return null;
+  const prodBuildIdPath = path.join(API_DIR, ".next-build", "BUILD_ID");
+  const defaultBuildIdPath = path.join(API_DIR, ".next", "BUILD_ID");
+  const hasProdBuild = fs.existsSync(prodBuildIdPath);
+  const hasDefaultBuild = fs.existsSync(defaultBuildIdPath);
+  if (!hasProdBuild && !hasDefaultBuild) {
+    console.log(`[worker] no Next.js production build at ${API_DIR}; routing packet runs to ${APP_BASE_URL}`);
+    return null;
+  }
+  // next.config.js selects ".next-build" when NODE_ENV === "production".
+  if (hasProdBuild && process.env.NODE_ENV !== "production") {
+    process.env.NODE_ENV = "production";
+  }
+  const { default: next } = await import("next");
+  const app = next({ dev: false, dir: API_DIR, hostname: "127.0.0.1", port: 0 });
+  const handle = app.getRequestHandler();
+  await app.prepare();
+  const server = createServer((request, response) => handle(request, response));
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    server.close();
+    throw new Error("Could not determine local loopback runner port.");
+  }
+  localRunnerServer = server;
+  localRunnerBaseUrl = `http://127.0.0.1:${address.port}`;
+  const shutdown = (signal) => {
+    console.log(`[worker] ${signal} received; closing local internal runner.`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  console.log(`[worker] in-process packet runner listening on ${localRunnerBaseUrl} (offloaded from web dyno)`);
+  return localRunnerBaseUrl;
+}
 const WORKER_STALE_RUNNING_JOB_INTERVAL = `${Math.max(1, Math.round(WORKER_STALE_RUNNING_JOB_MS / 60_000))} minutes`;
 const WORKER_IN_FLIGHT_WAIT_MS = Number(process.env.WORKER_IN_FLIGHT_WAIT_MS ?? 2 * 60_000);
 const WORKER_IN_FLIGHT_POLL_MS = Number(process.env.WORKER_IN_FLIGHT_POLL_MS ?? 5_000);
@@ -2434,7 +2488,8 @@ async function runJob(job) {
   }
 
   const startedAt = Date.now();
-  const response = await fetch(`${APP_BASE_URL}/api/internal/jobs/${job.id}/run`, {
+  const runnerBase = resolveInternalApiBaseUrl();
+  const response = await fetch(`${runnerBase}/api/internal/jobs/${job.id}/run`, {
     method: "POST",
     headers: {
       "x-worker-secret": WORKER_SECRET,
@@ -2486,7 +2541,7 @@ async function runTallyQueueJob(job) {
 
   for (let batch = 0; batch < 500; batch += 1) {
     const response = await fetch(
-      `${APP_BASE_URL}/api/bank-statements/tally/queue-jobs/${job.id}/run`,
+      `${resolveInternalApiBaseUrl()}/api/bank-statements/tally/queue-jobs/${job.id}/run`,
       {
         method: "POST",
         headers: { "x-worker-secret": WORKER_SECRET },
@@ -2564,8 +2619,9 @@ async function dispatchPacketJob(job) {
 }
 
 async function main() {
+  await startLocalInternalRunner();
   console.log(
-    `[worker] started name=${WORKER_NAME} pool=${WORKER_POOL} appBase=${APP_BASE_URL} pollMs=${WORKER_POLL_INTERVAL_MS} bankPdfMode=adaptive_ai batchPages=${BANK_STATEMENT_BATCH_PAGE_SIZE} concurrency=${BANK_STATEMENT_BATCH_CONCURRENCY}`
+    `[worker] started name=${WORKER_NAME} pool=${WORKER_POOL} appBase=${APP_BASE_URL} runnerBase=${resolveInternalApiBaseUrl()} packetConcurrency=${WORKER_PACKET_CONCURRENCY} pollMs=${WORKER_POLL_INTERVAL_MS} bankPdfMode=adaptive_ai batchPages=${BANK_STATEMENT_BATCH_PAGE_SIZE} concurrency=${BANK_STATEMENT_BATCH_CONCURRENCY}`
   );
   let lastIdleLogAt = 0;
   let lastLeaseCleanupAt = 0;
@@ -2613,7 +2669,7 @@ async function main() {
       if (Date.now() - lastStorageCleanupAt >= STORAGE_CLEANUP_INTERVAL_MS) {
         lastStorageCleanupAt = Date.now();
         try {
-          const response = await fetch(`${APP_BASE_URL}/api/internal/storage-cleanup`, {
+          const response = await fetch(`${resolveInternalApiBaseUrl()}/api/internal/storage-cleanup`, {
             method: "POST",
             headers: { "x-worker-secret": WORKER_SECRET },
           });
