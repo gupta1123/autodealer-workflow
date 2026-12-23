@@ -6,7 +6,41 @@ import {
 } from "./readback.mjs";
 import { buildPurchaseVoucherXml, purchaseProposedVoucherNumber } from "./voucher-xml.mjs";
 
-const normalizeLoose = (v) => String(v ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+const normalizeLoose = (v) => String(v ?? "").replace(/[\u200b-\u200d\ufeff]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
+
+function exactTallyMasterName(master) {
+  const raw = typeof master?.rawName === "string" && master.rawName.trim() ? master.rawName : master?.name;
+  return typeof raw === "string" && raw.trim() ? raw : "";
+}
+
+export function applyResolvedPurchaseMasterNames(payload, resolved) {
+  if (!payload || !resolved) return payload;
+  const pick = (map, value) => {
+    if (!map || !value) return value;
+    return map.get(normalizeLoose(value)) ?? value;
+  };
+  const remapEntry = (entry) => (entry && typeof entry === "object" && entry.name
+    ? { ...entry, name: pick(resolved.ledgerExactNames, entry.name) }
+    : entry);
+  const remappedLedgers = payload.ledgers && typeof payload.ledgers === "object"
+    ? Object.fromEntries(Object.entries(payload.ledgers).map(([k, v]) => [k, remapEntry(v)]))
+    : payload.ledgers;
+  return {
+    ...payload,
+    supplierLedgerName: pick(resolved.ledgerExactNames, payload.supplierLedgerName),
+    items: Array.isArray(payload.items)
+      ? payload.items.map((item) => ({
+          ...item,
+          stockItemName: pick(resolved.stockExactNames, item?.stockItemName),
+          purchaseLedgerName: pick(resolved.ledgerExactNames, item?.purchaseLedgerName),
+          ...(item?.godownName ? { godownName: pick(resolved.godownExactNames, item.godownName) } : {}),
+        }))
+      : payload.items,
+    ...(Array.isArray(payload.charges) ? { charges: payload.charges.map(remapEntry) } : {}),
+    ...(Array.isArray(payload.withholdings) ? { withholdings: payload.withholdings.map(remapEntry) } : {}),
+    ...(remappedLedgers ? { ledgers: remappedLedgers } : {}),
+  };
+}
 
 export async function readPurchaseVoucherNumbering(tallyUrl, companyName, helpers) {
   const { exportTallyCollection, buildRequestedLedgerFormula, extractBlocks, getAttribute, getTagText, cleanXmlText } = helpers;
@@ -41,6 +75,10 @@ export async function validatePurchasePayloadMasters(tallyUrl, companyName, payl
     throw new Error("Purchase voucher is missing its selected Tally ledgers or stock items.");
   }
 
+  const LEDGER_FIELDS = "Name,Parent,GUID,PartyGSTIN,TaxType,GSTDutyHead,RateOfTaxCalculation";
+  const STOCK_FIELDS = "Name,Parent,GUID,BaseUnits,OriginalBaseUnits,GSTHSNCode,HSNCode";
+  const GODOWN_FIELDS = "Name,Parent,GUID";
+
   const fetchMasters = (collectionName, tallyType, fetchFields, filterName, names) =>
     names.length === 0 ? "" : exportTallyCollection(tallyUrl, {
       collectionName, tallyType, fetchFields, companyName,
@@ -48,13 +86,31 @@ export async function validatePurchasePayloadMasters(tallyUrl, companyName, payl
       filterNames: [filterName],
     });
 
-  const ledgerXml = await fetchMasters("Kalika Validate Purchase Ledgers", "Ledger", "Name,Parent,GUID,PartyGSTIN,TaxType,GSTDutyHead,RateOfTaxCalculation", "KalikaRequestedPurchaseLedger", ledgerNames);
-  const stockXml = await fetchMasters("Kalika Validate Purchase Stock", "StockItem", "Name,Parent,GUID,BaseUnits,OriginalBaseUnits,GSTHSNCode,HSNCode", "KalikaRequestedPurchaseStock", stockItemNames);
-  const godownXml = await fetchMasters("Kalika Validate Purchase Godowns", "Godown", "Name,Parent,GUID", "KalikaRequestedPurchaseGodown", godownNames);
+  const ledgerXml = await fetchMasters("Kalika Validate Purchase Ledgers", "Ledger", LEDGER_FIELDS, "KalikaRequestedPurchaseLedger", ledgerNames);
+  const stockXml = await fetchMasters("Kalika Validate Purchase Stock", "StockItem", STOCK_FIELDS, "KalikaRequestedPurchaseStock", stockItemNames);
+  const godownXml = await fetchMasters("Kalika Validate Purchase Godowns", "Godown", GODOWN_FIELDS, "KalikaRequestedPurchaseGodown", godownNames);
 
   const liveLedgers = new Map(parseMasterCollection(ledgerXml, "LEDGER").map((m) => [normalizeLoose(m.name), m]));
   const liveStocks = new Map(parseMasterCollection(stockXml, "STOCKITEM").map((m) => [normalizeLoose(m.name), m]));
-  const liveGodowns = new Set(parseMasterCollection(godownXml, "GODOWN").map((m) => normalizeLoose(m.name)));
+  const liveGodowns = new Map(parseMasterCollection(godownXml, "GODOWN").map((m) => [normalizeLoose(m.name), m]));
+
+  // Tally's $$IsEqual:$Name:"..." misses masters whose stored Tally name has extra/double
+  // spaces, tabs, or leading/trailing spaces because cleanXmlText collapses whitespace.
+  // When any requested master is missing from the exact-name query, fall back to an
+  // unfiltered read for only that master type and match by normalized whitespace/case,
+  // preserving Tally's exact verbatim rawName for the outgoing voucher XML.
+  const backfillMissing = async (requestedNames, liveMap, collectionName, tallyType, fetchFields, tagName) => {
+    if (!requestedNames.some((n) => !liveMap.has(normalizeLoose(n)))) return;
+    const allXml = await exportTallyCollection(tallyUrl, { collectionName, tallyType, fetchFields, companyName });
+    for (const m of parseMasterCollection(allXml, tagName)) {
+      const key = normalizeLoose(m.name);
+      if (key && !liveMap.has(key)) liveMap.set(key, m);
+    }
+  };
+  await backfillMissing(ledgerNames, liveLedgers, "Kalika Validate Purchase Ledgers Fallback", "Ledger", LEDGER_FIELDS, "LEDGER");
+  await backfillMissing(stockItemNames, liveStocks, "Kalika Validate Purchase Stock Fallback", "StockItem", STOCK_FIELDS, "STOCKITEM");
+  await backfillMissing(godownNames, liveGodowns, "Kalika Validate Purchase Godowns Fallback", "Godown", GODOWN_FIELDS, "GODOWN");
+
   const missing = [
     ["Ledger", ledgerNames.filter((n) => !liveLedgers.has(normalizeLoose(n)))],
     ["Stock item", stockItemNames.filter((n) => !liveStocks.has(normalizeLoose(n)))],
@@ -102,6 +158,12 @@ export async function validatePurchasePayloadMasters(tallyUrl, companyName, payl
       throw new Error(`${live.name} now uses HSN ${live.hsnCode} in Tally, not ${item.hsn}. Refresh and review the item.`);
     }
   }
+
+  return {
+    ledgerExactNames: new Map([...liveLedgers.entries()].map(([k, m]) => [k, exactTallyMasterName(m)])),
+    stockExactNames: new Map([...liveStocks.entries()].map(([k, m]) => [k, exactTallyMasterName(m)])),
+    godownExactNames: new Map([...liveGodowns.entries()].map(([k, m]) => [k, exactTallyMasterName(m)])),
+  };
 }
 
 export async function postPurchaseVoucher(tallyUrl, payload, companyName, options = {}, helpers) {
@@ -149,17 +211,17 @@ export async function postPurchaseVoucher(tallyUrl, payload, companyName, option
 
   await yieldTallyLane();
   options.onStage?.("validating_masters");
-  await measure("masterValidation", () => validatePurchasePayloadMasters(tallyUrl, companyName, payload, helpers));
+  const resolvedMasters = await measure("masterValidation", () => validatePurchasePayloadMasters(tallyUrl, companyName, payload, helpers));
   const numbering = await measure("voucherNumberingRead", () => readPurchaseVoucherNumbering(tallyUrl, companyName, helpers));
   const proposedVoucherNumber = String(payload?.voucherNumber || purchaseProposedVoucherNumber(payload, { normalizeTallyDate })).trim();
   const numberedPayload = numbering.acceptsProvidedNumber && proposedVoucherNumber
     ? { ...payload, useCustomVoucherNumber: true, voucherNumber: proposedVoucherNumber }
     : { ...payload, useCustomVoucherNumber: false, voucherNumber: undefined };
 
-  let postingPayload = numberedPayload;
+  let postingPayload = applyResolvedPurchaseMasterNames(numberedPayload, resolvedMasters);
   if (payload?.ewayBill && payload.ewayBill.toAddress === undefined) {
     const companyAddress = await readCompanyAddress(tallyUrl, companyName).catch(() => null);
-    if (companyAddress) postingPayload = { ...numberedPayload, ewayBill: { ...payload.ewayBill, consignee: companyAddress } };
+    if (companyAddress) postingPayload = { ...postingPayload, ewayBill: { ...payload.ewayBill, consignee: companyAddress } };
   }
 
   const numberingMeta = {

@@ -1,5 +1,10 @@
 function normalizeLooseName(value) {
-  return String(value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+  return String(value ?? "").replace(/[\u200b-\u200d\ufeff]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function preserveMasterName(value) {
+  const raw = String(value ?? "");
+  return raw.trim() ? raw : "";
 }
 
 export function toPurchaseMoney(value, label, options = {}) {
@@ -46,7 +51,7 @@ export function normalizePurchaseAllocations(payload) {
   const charges = [];
   for (const entry of debitChargesSource) {
     if (!entry) continue;
-    const name = String(entry.name || "").trim();
+    const name = preserveMasterName(entry.name);
     const amount = toPurchaseMoney(entry.amount, "purchase charge amount", {
       allowZero: true,
       allowNegative: true,
@@ -70,7 +75,7 @@ export function normalizePurchaseAllocations(payload) {
   const withholdings = [];
   for (const entry of withholdingSource) {
     if (!entry) continue;
-    const name = String(entry.name || "").trim();
+    const name = preserveMasterName(entry.name);
     const rawAmount = toPurchaseMoney(entry.amount, "withholding amount", {
       allowZero: true,
       allowNegative: true,
@@ -93,7 +98,7 @@ export function normalizePurchaseAllocations(payload) {
 
   let roundOff = null;
   if (ledgers.roundOff) {
-    const name = String(ledgers.roundOff.name || "").trim();
+    const name = preserveMasterName(ledgers.roundOff.name);
     const amount = toPurchaseMoney(ledgers.roundOff.amount, "round-off amount", {
       allowZero: true,
       allowNegative: true,

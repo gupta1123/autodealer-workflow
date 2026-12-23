@@ -25,8 +25,13 @@ export const ATTACH_DOCUMENTS_ADDON = {
 };
 
 const normText = (v) => String(v ?? "").trim();
+const rawMasterText = (v) => {
+  const raw = String(v ?? "");
+  return raw.trim() ? raw : "";
+};
 const makeXmlHelpers = (escapeXml) => ({
   tag: (name, value) => `<${name}>${escapeXml(normText(value))}</${name}>`,
+  rawTag: (name, value) => `<${name}>${escapeXml(rawMasterText(value))}</${name}>`,
   opt: (name, value) => (normText(value) ? `<${name}>${escapeXml(normText(value))}</${name}>` : ""),
   udf: (def, type, value, quote = "`") => {
     const t = def.name.toUpperCase();
@@ -36,9 +41,9 @@ const makeXmlHelpers = (escapeXml) => ({
 });
 
 export function buildPurchaseInventoryEntryXml(item, { escapeXml }) {
-  const { tag, opt } = makeXmlHelpers(escapeXml);
-  const stockItemName = normText(item?.stockItemName);
-  const purchaseLedgerName = normText(item?.purchaseLedgerName);
+  const { tag, rawTag, opt } = makeXmlHelpers(escapeXml);
+  const stockItemName = rawMasterText(item?.stockItemName);
+  const purchaseLedgerName = rawMasterText(item?.purchaseLedgerName);
   const description = normText(item?.description);
   const hsn = String(item?.hsn || "").replace(/\D/g, "").slice(0, 8);
   const unit = normText(item?.unit);
@@ -53,14 +58,14 @@ export function buildPurchaseInventoryEntryXml(item, { escapeXml }) {
   const qtyText = `${String(item?.quantity ?? "").replace(/,/g, "").trim()} ${unit}`;
   const rateText = `${String(item?.rate ?? "").replace(/,/g, "").trim()}/${unit}`;
   const amtText = amount.toFixed(2);
-  const godownName = normText(item?.godownName);
+  const godownName = rawMasterText(item?.godownName);
   const batchAllocation = godownName
-    ? `<BATCHALLOCATIONS.LIST>${tag("GODOWNNAME", godownName)}${tag("BATCHNAME", normText(item?.batchName) || "Primary Batch")}${tag("DESTINATIONGODOWNNAME", godownName)}<AMOUNT>-${amtText}</AMOUNT>${tag("ACTUALQTY", qtyText)}${tag("BILLEDQTY", qtyText)}</BATCHALLOCATIONS.LIST>`
+    ? `<BATCHALLOCATIONS.LIST>${rawTag("GODOWNNAME", godownName)}${tag("BATCHNAME", normText(item?.batchName) || "Primary Batch")}${rawTag("DESTINATIONGODOWNNAME", godownName)}<AMOUNT>-${amtText}</AMOUNT>${tag("ACTUALQTY", qtyText)}${tag("BILLEDQTY", qtyText)}</BATCHALLOCATIONS.LIST>`
     : "";
 
   return [
     "<ALLINVENTORYENTRIES.LIST>",
-    tag("STOCKITEMNAME", stockItemName),
+    rawTag("STOCKITEMNAME", stockItemName),
     opt("DESCRIPTION", description),
     "<GSTHSNINFERAPPLICABILITY>Specify Details Here</GSTHSNINFERAPPLICABILITY>",
     tag("GSTHSNNAME", hsn),
@@ -71,7 +76,7 @@ export function buildPurchaseInventoryEntryXml(item, { escapeXml }) {
     tag("ACTUALQTY", qtyText),
     tag("BILLEDQTY", qtyText),
     batchAllocation,
-    `<ACCOUNTINGALLOCATIONS.LIST>${tag("LEDGERNAME", purchaseLedgerName)}<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-${amtText}</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>`,
+    `<ACCOUNTINGALLOCATIONS.LIST>${rawTag("LEDGERNAME", purchaseLedgerName)}<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-${amtText}</AMOUNT></ACCOUNTINGALLOCATIONS.LIST>`,
     "</ALLINVENTORYENTRIES.LIST>",
   ].join("");
 }
@@ -163,13 +168,13 @@ export function purchaseProposedVoucherNumber(payload, { normalizeTallyDate }) {
 
 export function buildPurchaseVoucherXml(payload, fallbackCompanyName, helpers) {
   const { escapeXml, toIsoLikeDate, buildLedgerEntryXml, buildBillAllocationsXml, wrapVoucherMessagesXml } = helpers;
-  const { tag, opt } = makeXmlHelpers(escapeXml);
+  const { tag, rawTag, opt } = makeXmlHelpers(escapeXml);
   const companyName = normText(payload?.companyName || fallbackCompanyName);
   const voucherDate = toIsoLikeDate(payload?.voucherDate || payload?.supplierInvoiceDate);
   const supplierInvoiceDate = toIsoLikeDate(payload?.supplierInvoiceDate);
   const supplierInvoiceNumber = normText(payload?.supplierInvoiceNumber);
   const requestedVoucherNumber = payload?.useCustomVoucherNumber === true ? normText(payload?.voucherNumber) : "";
-  const supplierLedgerName = normText(payload?.supplierLedgerName);
+  const supplierLedgerName = rawMasterText(payload?.supplierLedgerName);
   const baseNarration = normText(payload?.narration);
   const vehicleNumber = normText(payload?.vehicleNumber);
   const cleanAlnum = (s) => s.replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -215,7 +220,7 @@ export function buildPurchaseVoucherXml(payload, fallbackCompanyName, helpers) {
     `<DATE>${voucherDate}</DATE><EFFECTIVEDATE>${voucherDate}</EFFECTIVEDATE><VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>`,
     opt("VOUCHERNUMBER", requestedVoucherNumber),
     tag("REFERENCE", supplierInvoiceNumber), `<REFERENCEDATE>${supplierInvoiceDate}</REFERENCEDATE>`,
-    tag("PARTYLEDGERNAME", supplierLedgerName), tag("BASICBASEPARTYNAME", supplierLedgerName),
+    rawTag("PARTYLEDGERNAME", supplierLedgerName), rawTag("BASICBASEPARTYNAME", supplierLedgerName),
     "<PERSISTEDVIEW>Invoice Voucher View</PERSISTEDVIEW><VCHENTRYMODE>Item Invoice</VCHENTRYMODE><ISINVOICE>Yes</ISINVOICE><ISOPTIONAL>No</ISOPTIONAL><DIFFACTUALQTY>No</DIFFACTUALQTY>",
     tag("NARRATION", narration),
     buildPurchaseEwayBillXml(payload?.ewayBill, { escapeXml, toIsoLikeDate }),

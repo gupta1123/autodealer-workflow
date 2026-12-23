@@ -8,6 +8,7 @@ import {
 import { normalizePurchaseAllocations } from "./allocations.mjs";
 import { parseTallyQuantityString } from "./readback.mjs";
 import { safeDocumentPathSegment, sharedPurchaseDocumentFileName } from "./document-storage.mjs";
+import { applyResolvedPurchaseMasterNames, validatePurchasePayloadMasters } from "./poster.mjs";
 import { purchaseProposedVoucherNumber } from "./voucher-xml.mjs";
 
 function basePayload(overrides = {}) {
@@ -270,4 +271,56 @@ test("safeDocumentPathSegment strips trailing dots after slicing and blocks rese
   assert.equal(safeDocumentPathSegment("CON", "fallback"), "fallback");
   assert.equal(safeDocumentPathSegment("A".repeat(99) + ".B", "fallback", 100), "A".repeat(99));
   assert.equal(sharedPurchaseDocumentFileName({ supplierLedgerName: "Abc Pvt.", supplierInvoiceNumber: "1/2" }), "Abc Pvt. 1-2.pdf");
+});
+
+test("validatePurchasePayloadMasters resolves Tally ledgers with extra/trailing whitespace via unfiltered fallback and preserves exact XML name", async () => {
+  const payload = basePayload({ supplierLedgerName: "Shaikh Brothers Scrap Suppliers" });
+  const queries = [];
+  const exportTallyCollection = async (_url, opts) => {
+    queries.push({ tallyType: opts.tallyType, filtered: Boolean(opts.filterNames?.length) });
+    if (opts.tallyType === "Ledger" && opts.filterNames?.length) {
+      // Simulate Tally's $$IsEqual missing "Shaikh  Brothers Scrap Suppliers " while returning the other ledgers.
+      return `<ENVELOPE><BODY><DATA><COLLECTION>
+        <LEDGER NAME="M.S. Scrap Purchase"><PARENT>Purchase Accounts</PARENT></LEDGER>
+        <LEDGER NAME="Input ITC CGST 9%"><PARENT>Duties &amp; Taxes</PARENT><RATEOFTAXCALCULATION>9</RATEOFTAXCALCULATION></LEDGER>
+        <LEDGER NAME="Input ITC SGST 9%"><PARENT>Duties &amp; Taxes</PARENT><RATEOFTAXCALCULATION>9</RATEOFTAXCALCULATION></LEDGER>
+      </COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Ledger") {
+      return `<ENVELOPE><BODY><DATA><COLLECTION>
+        <LEDGER NAME="Shaikh  Brothers Scrap Suppliers "><PARENT>Sundry Creditors</PARENT><PARTYGSTIN>27APIPS8272D1ZI</PARTYGSTIN></LEDGER>
+        <LEDGER NAME="M.S. Scrap Purchase"><PARENT>Purchase Accounts</PARENT></LEDGER>
+        <LEDGER NAME="Input ITC CGST 9%"><PARENT>Duties &amp; Taxes</PARENT><RATEOFTAXCALCULATION>9</RATEOFTAXCALCULATION></LEDGER>
+        <LEDGER NAME="Input ITC SGST 9%"><PARENT>Duties &amp; Taxes</PARENT><RATEOFTAXCALCULATION>9</RATEOFTAXCALCULATION></LEDGER>
+      </COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    if (opts.tallyType === "StockItem") {
+      return `<ENVELOPE><BODY><DATA><COLLECTION>
+        <STOCKITEM NAME="M S Scrap &amp; Sponge Iron"><BASEUNITS>MTS</BASEUNITS><GSTHSNCODE>72044900</GSTHSNCODE></STOCKITEM>
+      </COLLECTION></DATA></BODY></ENVELOPE>`;
+    }
+    return "<ENVELOPE><BODY><DATA><COLLECTION></COLLECTION></DATA></BODY></ENVELOPE>";
+  };
+  const parseMasterCollection = (xml, tagName) => {
+    const blocks = xml.match(new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "gi")) || [];
+    return blocks.map((b) => {
+      const rawName = (b.match(/\bNAME="([^"]*)"/i)?.[1] || "").replaceAll("&amp;", "&");
+      const name = rawName.replace(/\s+/g, " ").trim();
+      const tag = (t) => b.match(new RegExp(`<${t}>([^<]*)</${t}>`, "i"))?.[1]?.replaceAll("&amp;", "&") || null;
+      return { name, rawName, parent: tag("PARENT"), gstin: tag("PARTYGSTIN"), unitName: tag("BASEUNITS"), hsnCode: tag("GSTHSNCODE"), taxRate: tag("RATEOFTAXCALCULATION"), raw: {} };
+    });
+  };
+  const resolved = await validatePurchasePayloadMasters("http://localhost:9000", payload.companyName, payload, {
+    exportTallyCollection,
+    buildRequestedLedgerFormula: () => "TRUE",
+    parseMasterCollection,
+  });
+  assert.equal(queries.filter((q) => q.tallyType === "Ledger" && !q.filtered).length, 1);
+  assert.equal(queries.filter((q) => q.tallyType === "StockItem" && !q.filtered).length, 0);
+  const remapped = applyResolvedPurchaseMasterNames(payload, resolved);
+  assert.equal(remapped.supplierLedgerName, "Shaikh  Brothers Scrap Suppliers ");
+  const xml = buildPurchaseVoucherXml(remapped, payload.companyName);
+  assert.match(xml, /<PARTYLEDGERNAME>Shaikh  Brothers Scrap Suppliers <\/PARTYLEDGERNAME>/);
+  assert.match(xml, /<BASICBASEPARTYNAME>Shaikh  Brothers Scrap Suppliers <\/BASICBASEPARTYNAME>/);
+  assert.match(xml, /<LEDGERNAME>Shaikh  Brothers Scrap Suppliers <\/LEDGERNAME>/);
 });

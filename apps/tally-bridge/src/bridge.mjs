@@ -366,9 +366,24 @@ function decodeXmlEntities(value) {
 
 function cleanXmlText(value) {
   return decodeXmlEntities(value)
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200d\ufeff]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function decodeRawXmlText(value) {
+  return decodeXmlEntities(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+}
+
+function getRawTagText(block, tagName) {
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = block.match(new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "i"));
+  return match ? decodeRawXmlText(match[1]) : null;
+}
+
+function getRawAttribute(block, attributeName) {
+  const match = block.match(new RegExp(`\\b${attributeName}\\s*=\\s*"([^"]*)"`, "i"));
+  return match ? decodeRawXmlText(match[1]) : null;
 }
 
 function getTagText(block, tagName) {
@@ -2404,6 +2419,7 @@ async function exportCompactCashDiscountEvidenceXml(
 }
 
 function toMaster(block, tagName) {
+  const rawName = getRawAttribute(block, "NAME") || getRawTagText(block, "NAME");
   const name = getAttribute(block, "NAME") || getTagText(block, "NAME");
   if (!name) return null;
   const optionalMasterValue = (value) => {
@@ -2470,6 +2486,7 @@ function toMaster(block, tagName) {
 
   return {
     name,
+    rawName: rawName && rawName.trim() ? rawName : name,
     guid: getTagText(block, "GUID"),
     parent: getTagText(block, "PARENT"),
     gstin: optionalMasterValue(
